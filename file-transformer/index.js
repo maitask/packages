@@ -254,6 +254,26 @@ function parseDelimitedScalar(value, config) {
   return config.inferTypes ? parseScalar(String(value).trim()) : value;
 }
 
+const MAX_YAML_DEPTH = 128;
+const MAX_XML_DEPTH = 256;
+
+function findXmlTagEnd(source, start) {
+  let quote = null;
+  for (let i = start; i < source.length; i++) {
+    const char = source[i];
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '>') return i;
+  }
+  return -1;
+}
+
 function parseXml(text) {
   const root = { name: '#document', attributes: {}, children: [] };
   const stack = [root];
@@ -292,13 +312,13 @@ function parseXml(text) {
     }
 
     if (source.startsWith('<!', index)) {
-      const end = source.indexOf('>', index + 2);
+      const end = findXmlTagEnd(source, index + 2);
       if (end === -1) throw new Error('Unclosed XML declaration');
       index = end + 1;
       continue;
     }
 
-    const close = source.indexOf('>', index + 1);
+    const close = findXmlTagEnd(source, index + 1);
     if (close === -1) throw new Error('Unclosed XML tag');
 
     const raw = source.slice(index + 1, close).trim();
@@ -319,6 +339,9 @@ function parseXml(text) {
     stack[stack.length - 1].children.push(node);
 
     if (!selfClosing) {
+      if (stack.length >= MAX_XML_DEPTH) {
+        throw new Error(`XML nesting exceeds maximum depth (${MAX_XML_DEPTH})`);
+      }
       stack.push(node);
     }
 
@@ -335,10 +358,10 @@ function parseXml(text) {
       throw new Error(`Unsafe key name in XML: ${elementChildren[0].name}`);
     }
     const out = Object.create(null);
-    out[elementChildren[0].name] = xmlNodeToValue(elementChildren[0]);
+    out[elementChildren[0].name] = xmlNodeToValue(elementChildren[0], 0);
     return out;
   }
-  return { root: elementChildren.map(xmlNodeToValue) };
+  return { root: elementChildren.map(child => xmlNodeToValue(child, 0)) };
 }
 
 function appendXmlText(node, value, preserve) {
@@ -371,7 +394,10 @@ function parseXmlTag(source) {
   return { name, attributes };
 }
 
-function xmlNodeToValue(node) {
+function xmlNodeToValue(node, depth = 0) {
+  if (depth > MAX_XML_DEPTH) {
+    throw new Error(`XML nesting exceeds maximum depth (${MAX_XML_DEPTH})`);
+  }
   const elementChildren = node.children.filter(child => child.type !== 'text');
   const text = node.children
     .filter(child => child.type === 'text')
@@ -392,7 +418,7 @@ function xmlNodeToValue(node) {
     if (!isSafePathKey(child.name)) {
       throw new Error(`Unsafe key name in XML: ${child.name}`);
     }
-    const childValue = xmlNodeToValue(child);
+    const childValue = xmlNodeToValue(child, depth + 1);
     if (Object.hasOwn(value, child.name)) {
       if (!Array.isArray(value[child.name])) value[child.name] = [value[child.name]];
       value[child.name].push(childValue);
@@ -407,8 +433,8 @@ function xmlNodeToValue(node) {
 function toXml(data, config) {
   const rootInfo = chooseXmlRoot(data, config.xmlRootName);
   const body = Array.isArray(rootInfo.value)
-    ? `<${rootInfo.name}>${rootInfo.value.map(item => serializeXmlElement(config.xmlItemName, item, config)).join('')}</${rootInfo.name}>`
-    : serializeXmlElement(rootInfo.name, rootInfo.value, config);
+    ? `<${rootInfo.name}>${rootInfo.value.map(item => serializeXmlElement(config.xmlItemName, item, config, 1)).join('')}</${rootInfo.name}>`
+    : serializeXmlElement(rootInfo.name, rootInfo.value, config, 0);
   return (config.xmlDeclaration ? '<?xml version="1.0" encoding="UTF-8"?>' : '') + body;
 }
 
@@ -422,10 +448,13 @@ function chooseXmlRoot(data, fallbackName) {
   return { name: sanitizeXmlName(fallbackName || 'root'), value: data };
 }
 
-function serializeXmlElement(name, value, config) {
+function serializeXmlElement(name, value, config, depth = 0) {
+  if (depth > MAX_XML_DEPTH) {
+    throw new Error(`XML serialization exceeds maximum depth (${MAX_XML_DEPTH})`);
+  }
   const tag = sanitizeXmlName(name);
   if (Array.isArray(value)) {
-    return value.map(item => serializeXmlElement(tag, item, config)).join('');
+    return value.map(item => serializeXmlElement(tag, item, config, depth + 1)).join('');
   }
 
   if (isPlainObject(value)) {
@@ -435,7 +464,7 @@ function serializeXmlElement(name, value, config) {
       .join('');
     const childKeys = Object.keys(value).filter(key => !isXmlSpecialKey(key));
     const text = Object.prototype.hasOwnProperty.call(value, '_text') ? escapeXmlText(value._text) : '';
-    const children = childKeys.map(key => serializeXmlElement(key, value[key], config)).join('');
+    const children = childKeys.map(key => serializeXmlElement(key, value[key], config, depth + 1)).join('');
 
     if (!text && !children) {
       return `<${tag}${attrText}/>`;
@@ -449,7 +478,7 @@ function serializeXmlElement(name, value, config) {
 function parseYaml(text) {
   const lines = prepareYamlLines(String(text || ''));
   if (lines.length === 0) return {};
-  const [value] = parseYamlBlock(lines, 0, lines[0].indent);
+  const [value] = parseYamlBlock(lines, 0, lines[0].indent, 0);
   return value;
 }
 
@@ -460,15 +489,21 @@ function prepareYamlLines(text) {
     .filter(line => line.text);
 }
 
-function parseYamlBlock(lines, index, indent) {
+function parseYamlBlock(lines, index, indent, depth = 0) {
+  if (depth > MAX_YAML_DEPTH) {
+    throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+  }
   if (index >= lines.length) return [{}, index];
   if (lines[index].indent < indent) return [{}, index];
   return lines[index].text.startsWith('-')
-    ? parseYamlSequence(lines, index, indent)
-    : parseYamlMapping(lines, index, indent);
+    ? parseYamlSequence(lines, index, indent, depth)
+    : parseYamlMapping(lines, index, indent, depth);
 }
 
-function parseYamlSequence(lines, index, indent) {
+function parseYamlSequence(lines, index, indent, depth = 0) {
+  if (depth > MAX_YAML_DEPTH) {
+    throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+  }
   const result = [];
 
   while (index < lines.length) {
@@ -480,7 +515,7 @@ function parseYamlSequence(lines, index, indent) {
 
     if (!rest) {
       const nestedIndent = nextNestedIndent(lines, index, indent);
-      const parsed = parseYamlBlock(lines, index, nestedIndent);
+      const parsed = parseYamlBlock(lines, index, nestedIndent, depth + 1);
       result.push(parsed[0]);
       index = parsed[1];
       continue;
@@ -494,7 +529,7 @@ function parseYamlSequence(lines, index, indent) {
       }
       if (pair.value === '') {
         const nestedIndent = nextNestedIndent(lines, index, indent);
-        const parsed = parseYamlBlock(lines, index, nestedIndent);
+        const parsed = parseYamlBlock(lines, index, nestedIndent, depth + 1);
         item[pair.key] = parsed[0];
         index = parsed[1];
       } else {
@@ -502,7 +537,7 @@ function parseYamlSequence(lines, index, indent) {
       }
 
       if (index < lines.length && lines[index].indent > indent) {
-        const parsed = parseYamlMapping(lines, index, lines[index].indent);
+        const parsed = parseYamlMapping(lines, index, lines[index].indent, depth + 1);
         const nestedMap = parsed[0];
         if (nestedMap && typeof nestedMap === 'object') {
           for (const key of Object.keys(nestedMap)) {
@@ -523,7 +558,10 @@ function parseYamlSequence(lines, index, indent) {
   return [result, index];
 }
 
-function parseYamlMapping(lines, index, indent) {
+function parseYamlMapping(lines, index, indent, depth = 0) {
+  if (depth > MAX_YAML_DEPTH) {
+    throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+  }
   const result = Object.create(null);
 
   while (index < lines.length) {
@@ -541,7 +579,7 @@ function parseYamlMapping(lines, index, indent) {
 
     if (pair.value === '') {
       const nestedIndent = nextNestedIndent(lines, index, indent);
-      const parsed = parseYamlBlock(lines, index, nestedIndent);
+      const parsed = parseYamlBlock(lines, index, nestedIndent, depth + 1);
       result[pair.key] = parsed[0];
       index = parsed[1];
     } else {
@@ -553,37 +591,53 @@ function parseYamlMapping(lines, index, indent) {
 }
 
 function toYaml(data, config) {
-  return serializeYamlValue(data, 0, config).replace(/\n$/, '');
+  return serializeYamlValue(data, 0, config, 0, new WeakSet()).replace(/\n$/, '');
 }
 
-function serializeYamlValue(value, indent, config) {
+function serializeYamlValue(value, indent, config, depth = 0, seen = new WeakSet()) {
+  if (depth > MAX_YAML_DEPTH) {
+    throw new Error(`YAML serialization exceeds maximum depth (${MAX_YAML_DEPTH})`);
+  }
   const pad = ' '.repeat(indent);
   const nextIndent = indent + config.yamlIndent;
 
-  if (Array.isArray(value)) {
-    if (value.length === 0) return '[]';
-    return value.map(item => {
-      if (isPlainObject(item) || Array.isArray(item)) {
-        const nested = serializeYamlValue(item, nextIndent, config);
-        return `${pad}-\n${nested}`;
-      }
-      return `${pad}- ${formatYamlScalar(item)}`;
-    }).join('\n');
+  if (value !== null && typeof value === 'object') {
+    if (seen.has(value)) {
+      throw new Error('Cannot serialize circular object reference to YAML');
+    }
+    seen.add(value);
   }
 
-  if (isPlainObject(value)) {
-    const entries = Object.entries(value);
-    if (entries.length === 0) return '{}';
-    return entries.map(([key, item]) => {
-      if (isPlainObject(item) || Array.isArray(item)) {
-        const nested = serializeYamlValue(item, nextIndent, config);
-        return `${pad}${key}:\n${nested}`;
-      }
-      return `${pad}${key}: ${formatYamlScalar(item)}`;
-    }).join('\n');
-  }
+  try {
+    if (Array.isArray(value)) {
+      if (value.length === 0) return '[]';
+      return value.map(item => {
+        if (isPlainObject(item) || Array.isArray(item)) {
+          const nested = serializeYamlValue(item, nextIndent, config, depth + 1, seen);
+          return `${pad}-\n${nested}`;
+        }
+        return `${pad}- ${formatYamlScalar(item)}`;
+      }).join('\n');
+    }
 
-  return `${pad}${formatYamlScalar(value)}`;
+    if (isPlainObject(value)) {
+      const entries = Object.entries(value);
+      if (entries.length === 0) return '{}';
+      return entries.map(([key, item]) => {
+        if (isPlainObject(item) || Array.isArray(item)) {
+          const nested = serializeYamlValue(item, nextIndent, config, depth + 1, seen);
+          return `${pad}${key}:\n${nested}`;
+        }
+        return `${pad}${key}: ${formatYamlScalar(item)}`;
+      }).join('\n');
+    }
+
+    return `${pad}${formatYamlScalar(value)}`;
+  } finally {
+    if (value !== null && typeof value === 'object') {
+      seen.delete(value);
+    }
+  }
 }
 
 function parseToml(text) {
@@ -893,12 +947,33 @@ function pushTomlArrayTable(root, path) {
 }
 
 function decodeXml(value) {
-  return String(value)
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+  return String(value).replace(
+    /&(?:#(\d+)|#x([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));/g,
+    (match, dec, hex, named) => {
+      if (dec !== undefined) {
+        const code = Number.parseInt(dec, 10);
+        if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+          return String.fromCodePoint(code);
+        }
+        return match;
+      }
+      if (hex !== undefined) {
+        const code = Number.parseInt(hex, 16);
+        if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+          return String.fromCodePoint(code);
+        }
+        return match;
+      }
+      switch (named) {
+        case 'lt': return '<';
+        case 'gt': return '>';
+        case 'quot': return '"';
+        case 'apos': return "'";
+        case 'amp': return '&';
+        default: return match;
+      }
+    }
+  );
 }
 
 function escapeXmlText(value) {

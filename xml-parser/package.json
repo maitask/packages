@@ -70,7 +70,8 @@
         "properties": {
           "xml": {
             "type": "string",
-            "title": "Xml"
+            "title": "Xml",
+            "description": "XML document string to parse or query."
           }
         },
         "required": [
@@ -87,19 +88,57 @@
               "parse",
               "query"
             ],
-            "default": "parse"
+            "default": "parse",
+            "description": "Action to execute: \"parse\" XML into a JSON tree or \"query\" nodes with XPath."
           },
           "xpath": {
             "type": "string",
-            "title": "Xpath"
+            "title": "Xpath",
+            "description": "XPath expression evaluated when operation is \"query\"."
           },
           "preserveWhitespace": {
             "type": "boolean",
             "title": "Preserve Whitespace",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Preserve raw whitespace inside XML text nodes."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether XML parsing or XPath querying succeeded."
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "parse",
+              "query"
+            ],
+            "description": "Executed operation."
+          },
+          "result": {
+            "description": "Parsed XML JSON tree or matched XPath node/value result."
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object on failure."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata.",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

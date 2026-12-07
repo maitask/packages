@@ -58,12 +58,14 @@
           "audioUrl": {
             "type": "string",
             "title": "Audio Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "Public HTTP/HTTPS URL of the source audio file to fetch and process."
           },
           "audioData": {
             "type": "string",
             "title": "Audio Data",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Base64-encoded or data-URI audio payload (alternative to audioUrl)."
           },
           "task": {
             "type": "string",
@@ -75,11 +77,13 @@
               "summarize",
               "generate"
             ],
-            "default": "transcribe"
+            "default": "transcribe",
+            "description": "Audio operation to perform: transcribe, translate, analyze, summarize, or generate speech."
           },
           "language": {
             "type": "string",
-            "title": "Language"
+            "title": "Language",
+            "description": "Optional ISO-639-1 language hint for transcription or analysis (for example, \"en\" or \"zh\")."
           },
           "provider": {
             "type": "string",
@@ -89,30 +93,36 @@
               "gemini",
               "openai"
             ],
-            "default": "whisper"
+            "default": "whisper",
+            "description": "Upstream AI audio provider (whisper, openai, or gemini)."
           },
           "model": {
             "type": "string",
-            "title": "Model"
+            "title": "Model",
+            "description": "Optional provider-specific audio model override."
           },
           "prompt": {
             "type": "string",
-            "title": "Prompt"
+            "title": "Prompt",
+            "description": "Optional guiding prompt or instruction for transcription, analysis, or summarization."
           },
           "text": {
             "type": "string",
             "title": "Text",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Text to synthesize into speech when task is \"generate\"."
           },
           "voice": {
             "type": "string",
             "title": "Voice",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Voice identifier for speech generation (for example, \"alloy\")."
           },
           "response_format": {
             "type": "string",
             "title": "Response Format",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Output format returned by the transcription or speech API (for example, \"json\", \"srt\", \"mp3\")."
           },
           "speed": {
             "type": "number",
@@ -120,7 +130,8 @@
             "minimum": 0.25,
             "maximum": 4,
             "default": 1,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Playback speed multiplier for generated speech (0.25 to 4.0)."
           }
         }
       },
@@ -130,7 +141,8 @@
           "apiKey": {
             "type": "string",
             "title": "Api Key",
-            "format": "password"
+            "format": "password",
+            "description": "API key for the selected audio provider (falls back to trusted runtime secrets)."
           },
           "timeoutMs": {
             "type": "integer",
@@ -138,15 +150,95 @@
             "minimum": 1000,
             "maximum": 120000,
             "default": 30000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Per-request HTTP timeout in milliseconds."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback hosts."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Audio processing result (transcript, translation, analysis, summary, or base64 audio).",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Transcribed, translated, or analyzed text output."
+              },
+              "audioData": {
+                "type": "string",
+                "description": "Base64-encoded synthesized audio payload when task is \"generate\"."
+              },
+              "format": {
+                "type": "string",
+                "description": "Output audio or transcript format."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "provider": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

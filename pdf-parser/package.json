@@ -74,7 +74,8 @@
         "properties": {
           "base64": {
             "type": "string",
-            "title": "Base64"
+            "title": "Base64",
+            "description": "Base64-encoded PDF document bytes (supports uncompressed and FlateDecode streams)."
           }
         }
       },
@@ -86,9 +87,94 @@
             "title": "Max Text Length",
             "default": 200000,
             "minimum": 1,
-            "maximum": 2000000
+            "maximum": 2000000,
+            "description": "Maximum number of extracted characters to return."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Extracted PDF text, stream counters, and Info dictionary metadata.",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Extracted plain text from uncompressed and FlateDecode streams."
+              },
+              "pages": {
+                "type": "integer",
+                "description": "Detected page count."
+              },
+              "uncompressedStreams": {
+                "type": "integer",
+                "description": "Count of uncompressed PDF content streams processed."
+              },
+              "decompressedStreams": {
+                "type": "integer",
+                "description": "Count of FlateDecode streams decompressed in pure JavaScript."
+              },
+              "compressedStreamsSkipped": {
+                "type": "integer",
+                "description": "Count of unsupported compressed streams skipped."
+              },
+              "metadata": {
+                "type": "object",
+                "description": "Parsed PDF Info dictionary fields (title, author, creator, etc.).",
+                "additionalProperties": true
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

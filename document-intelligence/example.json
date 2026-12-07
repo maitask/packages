@@ -16,7 +16,7 @@
         "task": "summarize",
         "language": "zh-CN",
         "ai": {
-          "model": "gpt-5.5"
+          "model": "gpt-4o-mini"
         },
         "output": {
           "includeSources": true,

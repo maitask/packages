@@ -155,7 +155,7 @@ function buildConfig(input, options, context) {
     schema: isPlainObject(options.schema) ? options.schema : null,
     apiKey,
     baseUrl: normalizeBaseUrl(ai.baseUrl || options.baseUrl, DEFAULT_API_BASE_URL, allowPrivateHosts, allowInsecureHttp),
-    model: String(ai.model || options.model || 'gpt-5.5').trim(),
+    model: String(ai.model || options.model || 'gpt-4o-mini').trim(),
     temperature: readNumber(ai.temperature ?? options.temperature, 0.2, 0, 2),
     maxTokens: readBoundedInt(ai.maxTokens ?? options.maxTokens, 256, 8192, 1600),
     timeoutMs: readBoundedInt(options.timeoutMs ?? ai.timeoutMs, 1000, 180000, 60000),
@@ -234,6 +234,22 @@ function collectDocuments(input, config) {
 }
 
 async function requestModel(documents, config) {
+  const isReasoning = /^(?:gpt-5(?:$|[.-])|o[134](?:$|[.-]))/i.test(config.model);
+  const requestBody = {
+    model: config.model,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: systemPrompt(config) },
+      { role: 'user', content: JSON.stringify({ documents, task: config.task, labels: config.labels, schema: config.schema, language: config.language }) }
+    ]
+  };
+  if (isReasoning) {
+    requestBody.max_completion_tokens = config.maxTokens;
+  } else {
+    requestBody.temperature = config.temperature;
+    requestBody.max_tokens = config.maxTokens;
+  }
+
   const response = await requestWithRetry(
     `${config.baseUrl}/chat/completions`,
     {
@@ -242,16 +258,7 @@ async function requestModel(documents, config) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.apiKey}`
       },
-      body: JSON.stringify({
-        model: config.model,
-        temperature: config.temperature,
-        max_tokens: config.maxTokens,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt(config) },
-          { role: 'user', content: JSON.stringify({ documents, task: config.task, labels: config.labels, schema: config.schema, language: config.language }) }
-        ]
-      })
+      body: JSON.stringify(requestBody)
     },
     config.timeoutMs,
     config.retries

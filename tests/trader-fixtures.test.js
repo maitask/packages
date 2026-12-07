@@ -796,3 +796,86 @@ test('trader normalizes opaque transport exceptions without inspecting hostile e
     global.fetch = originalFetch;
   }
 });
+
+test('trader pure-JS HMAC-SHA256 matches RFC 4231 vectors and signs Binance/OKX without crypto.subtle', async t => {
+  const toHex = bytes => Buffer.from(bytes).toString('hex');
+  const fromHex = hex => Uint8Array.from(Buffer.from(hex, 'hex'));
+  const toBytes = text => new TextEncoder().encode(text);
+
+  // RFC 4231 Test Cases 1, 2, 3, 4, 6, 7
+  const vectors = [
+    {
+      key: fromHex('0b'.repeat(20)),
+      data: toBytes('Hi There'),
+      expected: 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7'
+    },
+    {
+      key: toBytes('Jefe'),
+      data: toBytes('what do ya want for nothing?'),
+      expected: '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'
+    },
+    {
+      key: fromHex('aa'.repeat(20)),
+      data: fromHex('dd'.repeat(50)),
+      expected: '773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe'
+    },
+    {
+      key: fromHex('0102030405060708090a0b0c0d0e0f10111213141516171819'),
+      data: fromHex('cd'.repeat(50)),
+      expected: '82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b'
+    },
+    {
+      key: fromHex('aa'.repeat(131)),
+      data: toBytes('Test Using Larger Than Block-Size Key - Hash Key First'),
+      expected: '60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54'
+    },
+    {
+      key: fromHex('aa'.repeat(131)),
+      data: toBytes('This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.'),
+      expected: '9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2'
+    }
+  ];
+
+  for (const vector of vectors) {
+    assert.equal(toHex(execute._hmacSha256Pure(vector.key, vector.data)), vector.expected);
+  }
+
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', {
+    value: undefined,
+    configurable: true,
+    writable: true
+  });
+  t.after(() => {
+    if (cryptoDescriptor) Object.defineProperty(globalThis, 'crypto', cryptoDescriptor);
+    else delete globalThis.crypto;
+  });
+
+  const server = await listen(async (request, response) => {
+    const body = await readRequest(request);
+    if (request.url.startsWith('/api/v3/account')) {
+      verifyBinanceSignature(request.url, 'exchange-secret');
+      return json(response, 200, { balances: [{ asset: 'USDT', free: '42', locked: '0' }] });
+    }
+    if (request.url.startsWith('/api/v5/account/balance')) {
+      verifyOkxSignature(request, body, 'exchange-secret');
+      return json(response, 200, { code: '0', data: [{ totalEq: '42', availEq: '42', details: [] }] });
+    }
+    return json(response, 404, { error: 'unexpected' });
+  });
+  t.after(server.close);
+
+  const binanceRes = await execute({
+    action: 'accountSnapshot',
+    symbol: 'BTCUSDT',
+    exchange: { provider: 'binance', market: 'spot', environment: 'testnet' }
+  }, providerOptions(server, 'binance'));
+  assert.equal(item(binanceRes).account.balances[0].total, '42');
+
+  const okxRes = await execute({
+    action: 'accountSnapshot',
+    symbol: 'BTCUSDT',
+    exchange: { provider: 'okx', market: 'spot', environment: 'testnet' }
+  }, providerOptions(server, 'okx'));
+  assert.equal(item(okxRes).account.totalEquity, '42');
+});

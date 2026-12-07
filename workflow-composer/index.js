@@ -148,7 +148,7 @@ function buildConfig(input, options, context) {
     language,
     apiKey,
     baseUrl: normalizeBaseUrl(options.baseUrl || ai.baseUrl, DEFAULT_API_BASE_URL, allowPrivateHosts, allowInsecureHttp),
-    model: String(options.model || ai.model || 'gpt-5.5').trim(),
+    model: String(options.model || ai.model || 'gpt-4o-mini').trim(),
     temperature: clampNumber(options.temperature, 0, 2, 0.2),
     maxTokens: clampInt(options.maxTokens, 512, 8192, 3500),
     timeoutMs: clampInt(options.timeoutMs, 1000, 180000, 90000),
@@ -176,6 +176,29 @@ function normalizeCatalog(value) {
 }
 
 async function requestModel(config, catalog) {
+  const isReasoning = /^(?:gpt-5(?:$|[.-])|o[134](?:$|[.-]))/i.test(config.model);
+  const requestBody = {
+    model: config.model,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: systemPrompt(config, catalog) },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          description: config.description,
+          language: config.language,
+          catalog
+        })
+      }
+    ]
+  };
+  if (isReasoning) {
+    requestBody.max_completion_tokens = config.maxTokens;
+  } else {
+    requestBody.temperature = config.temperature;
+    requestBody.max_tokens = config.maxTokens;
+  }
+
   const response = await requestWithRetry(
     `${config.baseUrl}/chat/completions`,
     {
@@ -184,23 +207,7 @@ async function requestModel(config, catalog) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.apiKey}`
       },
-      body: JSON.stringify({
-        model: config.model,
-        temperature: config.temperature,
-        max_tokens: config.maxTokens,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt(config, catalog) },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              description: config.description,
-              language: config.language,
-              catalog
-            })
-          }
-        ]
-      })
+      body: JSON.stringify(requestBody)
     },
     config.timeoutMs,
     config.retries

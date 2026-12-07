@@ -78,22 +78,26 @@
           "url": {
             "type": "string",
             "title": "URL",
-            "format": "uri"
+            "format": "uri",
+            "description": "Target web page HTTP/HTTPS URL to fetch and parse."
           },
           "label": {
             "type": "string",
-            "title": "Label"
+            "title": "Label",
+            "description": "Optional human-readable label identifying the target in batch output."
           },
           "href": {
             "type": "string",
             "title": "Href",
             "format": "uri",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Alias for url."
           },
           "name": {
             "type": "string",
             "title": "Name",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Alias for label."
           }
         }
       },
@@ -103,14 +107,16 @@
           "selectors": {
             "type": "object",
             "title": "Selectors",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Map of output field names to CSS selectors extracted from the parsed HTML tree."
           },
           "headingLevels": {
             "type": "array",
             "title": "Heading Levels",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Heading tag levels to collect (for example, [\"h1\", \"h2\"])."
           },
           "linkFilters": {
             "type": "object",
@@ -130,7 +136,8 @@
                   "type": "string"
                 }
               }
-            }
+            },
+            "description": "Include and exclude substring/pattern filters applied to extracted links."
           },
           "xpath": {
             "type": "object",
@@ -138,7 +145,8 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Map of output field names to XPath expressions evaluated against the parsed HTML tree."
           },
           "patterns": {
             "type": "array",
@@ -147,13 +155,15 @@
               "type": "object",
               "additionalProperties": true
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Regex extraction pattern rules applied to page text."
           },
           "preserveWhitespace": {
             "type": "boolean",
             "title": "Preserve Whitespace",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Preserve raw whitespace in extracted text nodes."
           },
           "headers": {
             "type": "object",
@@ -161,7 +171,8 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom HTTP request headers sent when fetching target pages."
           },
           "timeoutMs": {
             "type": "integer",
@@ -169,7 +180,8 @@
             "minimum": 1000,
             "maximum": 120000,
             "default": 30000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Per-request HTTP timeout in milliseconds."
           },
           "maxBytes": {
             "type": "integer",
@@ -177,15 +189,108 @@
             "minimum": 1024,
             "maximum": 10485760,
             "default": 5242880,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum HTML response size in bytes per target."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing scraping private or loopback URLs."
+          },
+          "concurrency": {
+            "type": "integer",
+            "title": "Concurrency",
+            "description": "Maximum number of target URLs scraped concurrently.",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 5,
+            "x-advanced": true
+          },
+          "retries": {
+            "type": "integer",
+            "title": "Retries",
+            "description": "Maximum retry attempts per URL on transient HTTP 408/429/5xx or network errors.",
+            "minimum": 0,
+            "maximum": 3,
+            "default": 2,
             "x-advanced": true
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Scraped target items and extraction summary.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Standardized scraped target items containing extracted titles, metadata, headings, links, and selector values."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Counts of total, succeeded, and failed targets.",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

@@ -17,20 +17,31 @@ The package accepts only absolute HTTP or HTTPS URLs, only sends `GET` or `HEAD`
 - Byte-safe Base64 results without UTF-8 conversion.
 - Stable error codes that do not contain target URLs, credentials, provider bodies, or arbitrary exception messages.
 
-## Input
+## Input & Trusted Options
 
 ```ts
 interface CfProxyInput {
   readonly url: string;
   readonly method?: 'GET' | 'HEAD';
   readonly headers?: Readonly<Record<string, string>>;
-  readonly config?: CfProxyConfig;
+}
+
+interface CfProxyOptions {
+  readonly allowedHosts?: readonly string[];
+  readonly allowedAuthHosts?: readonly string[];
+  readonly dockerRegistryHosts?: readonly string[];
+  readonly restrictPaths?: boolean;
+  readonly allowedPaths?: readonly string[];
+  readonly maxRedirects?: number;
+  readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
+  readonly allowPrivateHosts?: boolean;
 }
 ```
 
-The input and configuration must be plain own-data objects. Accessors, symbol properties, custom prototypes, unknown fields, legacy snake_case fields, and non-string header values are rejected. Request header names must follow the HTTP token grammar, header values cannot contain CR or LF characters, and callers cannot set managed transport headers such as `Host`, `Content-Length`, or `Transfer-Encoding`.
+The input and trusted options must be plain own-data objects. Accessors, symbol properties, custom prototypes, unknown fields (including untrusted `input.config`), legacy snake_case fields, and non-string header values are rejected. Request header names must follow the HTTP token grammar, header values cannot contain CR or LF characters, and callers cannot set managed transport headers such as `Host`, `Content-Length`, or `Transfer-Encoding`.
 
-### Configuration
+### Trusted Options (`options`)
 
 | Field | Default | Contract |
 | --- | --- | --- |
@@ -113,20 +124,22 @@ In Maitask Runtime, the HTTP operation must return `status`, plain string header
 ```js
 const { execute } = require('@maitask/cf-proxy');
 
-const result = await execute({
-  url: 'https://registry-1.docker.io/v2/library/ubuntu/manifests/latest',
-  method: 'GET',
-  headers: {
-    Accept: 'application/vnd.oci.image.manifest.v1+json'
+const result = await execute(
+  {
+    url: 'https://registry-1.docker.io/v2/library/ubuntu/manifests/latest',
+    method: 'GET',
+    headers: {
+      Accept: 'application/vnd.oci.image.manifest.v1+json'
+    }
   },
-  config: {
+  {
     restrictPaths: true,
     allowedPaths: ['/v2/library'],
     maxRedirects: 4,
     timeoutMs: 30000,
     maxResponseBytes: 8388608
   }
-});
+);
 
 if (!result.success) {
   throw new Error(result.error.code);

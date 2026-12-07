@@ -160,7 +160,7 @@ Failure output:
 Each package `package.json` defines `maitask.locales` (`en` and `zh`) and `maitask.schemas`:
 
 - `maitask.schemas.input`: JSON Schema describing accepted `input` payloads (using `properties` for object forms and standard multi-type schemas such as `["array", "object"]` when arrays or strings are also valid).
-- `maitask.schemas.options`: JSON Schema describing trusted `options` configuration. Packages that accept no configuration options (such as `@maitask/cf-proxy`, `@maitask/image-metadata`, and `@maitask/text-parser`) omit `maitask.schemas.options`.
+- `maitask.schemas.options`: JSON Schema describing trusted `options` configuration. Packages that accept no configuration options (such as `@maitask/image-metadata` and `@maitask/text-parser`) omit `maitask.schemas.options`.
 - Schema `"default"` values reflect real runtime defaults only, never placeholder literals copied from `example.json`.
 
 ## Runtime HTTP Execute Response

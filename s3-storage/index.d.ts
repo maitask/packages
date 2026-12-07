@@ -4,10 +4,13 @@ export interface S3StorageInput {
   body?: unknown;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  responseType?: 'text' | 'base64';
 }
 
 export interface S3StorageOptions {
   timeoutMs?: number;
+  retries?: number;
+  responseType?: 'text' | 'base64';
   allowInsecureHttp?: boolean;
   allowPrivateHosts?: boolean;
   allowPrivateHost?: boolean;
@@ -19,7 +22,10 @@ export interface S3StorageResult {
     mode: 'presigned-url';
     uploaded?: boolean;
     deleted?: boolean;
+    encoding?: 'text' | 'base64';
     content?: string;
+    bodyBase64?: string;
+    contentType?: string | null;
     size?: number;
     prefix?: string;
     keyCount?: number;

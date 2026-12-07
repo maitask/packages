@@ -53,7 +53,8 @@
         "properties": {
           "content": {
             "type": "string",
-            "title": "Content"
+            "title": "Content",
+            "description": "Raw CSV/TSV text content containing rows to import into NocoDB."
           }
         },
         "required": [
@@ -66,36 +67,43 @@
           "baseUrl": {
             "type": "string",
             "title": "Base Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "NocoDB server base URL."
           },
           "token": {
             "type": "string",
             "title": "Token",
-            "format": "password"
+            "format": "password",
+            "description": "NocoDB xc-token API credential (falls back to trusted runtime secrets)."
           },
           "baseId": {
             "type": "string",
-            "title": "Base Id"
+            "title": "Base Id",
+            "description": "Target NocoDB base/project identifier."
           },
           "tableName": {
             "type": "string",
-            "title": "Table Name"
+            "title": "Table Name",
+            "description": "Target NocoDB table name or ID."
           },
           "dryRun": {
             "type": "boolean",
             "title": "Dry Run",
-            "default": false
+            "default": false,
+            "description": "Parse and preview rows without sending write requests to NocoDB."
           },
           "delimiter": {
             "type": "string",
             "title": "Delimiter",
-            "default": ","
+            "default": ",",
+            "description": "Field delimiter for parsing the input CSV content."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing imports to private or loopback NocoDB instances."
           },
           "timeoutMs": {
             "type": "integer",
@@ -103,6 +111,25 @@
             "minimum": 1000,
             "maximum": 120000,
             "default": 30000,
+            "x-advanced": true,
+            "description": "Per-batch HTTP request timeout in milliseconds."
+          },
+          "batchSize": {
+            "type": "integer",
+            "title": "Batch Size",
+            "description": "Number of parsed rows uploaded per bulk insert API request.",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 500,
+            "x-advanced": true
+          },
+          "retries": {
+            "type": "integer",
+            "title": "Retries",
+            "description": "Maximum retry attempts per batch on transient 408/429/5xx or network failures.",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 2,
             "x-advanced": true
           }
         },
@@ -110,6 +137,97 @@
           "baseUrl",
           "baseId",
           "tableName"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "NocoDB CSV import summary or dry-run preview.",
+            "properties": {
+              "dryRun": {
+                "type": "boolean",
+                "description": "True when executed in dry-run preview mode."
+              },
+              "totalRows": {
+                "type": "integer",
+                "description": "Total parsed CSV rows."
+              },
+              "importedRows": {
+                "type": "integer",
+                "description": "Number of rows inserted into NocoDB (non-dry-run)."
+              },
+              "batches": {
+                "type": "integer",
+                "description": "Number of bulk insert batches sent."
+              },
+              "columns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Parsed column names."
+              },
+              "preview": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Sample row preview in dry-run mode."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
         ]
       }
     }

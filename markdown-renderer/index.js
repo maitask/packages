@@ -9,12 +9,13 @@
 
 function execute(input, options = {}, context = {}) {
     try {
+        const safeOptions = options && typeof options === 'object' ? options : {};
         const markdown = ensureMarkdown(input);
-        const format = options.format || 'html';
+        const format = safeOptions.format || 'html';
 
         let result;
         if (format === 'html') {
-            result = renderHtml(markdown, options);
+            result = renderHtml(markdown, safeOptions);
         } else if (format === 'plain') {
             result = renderPlain(markdown);
         } else {
@@ -102,12 +103,12 @@ function renderHtml(markdown, options = {}) {
         return `@@MAITASK_MEDIA_${idx}@@`;
     };
 
-    html = html.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_match, alt, src) => {
+    html = replaceMarkdownLinks(html, true, (alt, src) => {
         const safeSrc = escapeHtmlAttr(sanitizeSafeUrl(unescapeHtmlBasic(src), true));
         const safeAlt = escapeHtmlAttr(alt);
         return reserveMediaToken(`<img src="${safeSrc}" alt="${safeAlt}" />`);
     });
-    html = html.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_match, label, href) => {
+    html = replaceMarkdownLinks(html, false, (label, href) => {
         const safeHref = escapeHtmlAttr(sanitizeSafeUrl(unescapeHtmlBasic(href), false));
         const formattedLabel = processItalic(processBold(label));
         return reserveMediaToken(`<a href="${safeHref}">${formattedLabel}</a>`);
@@ -146,8 +147,8 @@ function renderPlain(markdown) {
     text = text.replace(/#{1,6}\s+/g, '');
     text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
     text = text.replace(/\*([^*]+)\*/g, '$1');
-    text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1');
-    text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+    text = replaceMarkdownLinks(text, true, alt => alt);
+    text = replaceMarkdownLinks(text, false, label => label);
     text = text.replace(/^>\s+/gm, '');
     text = text.replace(/^[-*+]\s+/gm, '');
     text = text.replace(/^\d+\.\s+/gm, '');
@@ -193,19 +194,86 @@ function processItalic(text) {
                .replace(/\b_([^_]+)_\b/g, '<em>$1</em>');
 }
 
-function processLinks(text) {
-    return text.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_match, label, href) => {
-        const safeHref = escapeHtmlAttr(sanitizeSafeUrl(unescapeHtmlBasic(href), false));
-        return `<a href="${safeHref}">${label}</a>`;
-    });
+function isWhitespaceCode(code) {
+    return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
 }
 
-function processImages(text) {
-    return text.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_match, alt, src) => {
-        const safeSrc = escapeHtmlAttr(sanitizeSafeUrl(unescapeHtmlBasic(src), true));
-        const safeAlt = escapeHtmlAttr(alt);
-        return `<img src="${safeSrc}" alt="${safeAlt}" />`;
-    });
+function replaceMarkdownLinks(text, isImage, replacer) {
+    if (text.indexOf('](') === -1) {
+        return text;
+    }
+
+    const marker = isImage ? '![' : '[';
+    const len = text.length;
+    const matchingClose = new Map();
+    let scannedUntil = 0;
+
+    function findMatchingParen(openPos) {
+        if (openPos < scannedUntil) {
+            const cached = matchingClose.get(openPos);
+            return cached === undefined ? -1 : cached;
+        }
+        const stack = [openPos];
+        let pos = openPos + 1;
+        while (pos < len) {
+            const code = text.charCodeAt(pos);
+            if (isWhitespaceCode(code)) {
+                break;
+            }
+            if (code === 40) {
+                stack.push(pos);
+            } else if (code === 41) {
+                const opener = stack.pop();
+                matchingClose.set(opener, pos);
+                if (stack.length === 0) {
+                    return pos;
+                }
+            }
+            pos += 1;
+        }
+        scannedUntil = pos;
+        return -1;
+    }
+
+    let out = '';
+    let cursor = 0;
+    let i = 0;
+
+    while (i < len) {
+        const start = text.indexOf(marker, i);
+        if (start === -1) {
+            break;
+        }
+        const labelStart = start + marker.length;
+        const closeBracket = text.indexOf(']', labelStart);
+        if (closeBracket === -1) {
+            break;
+        }
+        const openParen = closeBracket + 1;
+        if (openParen >= len || text.charCodeAt(openParen) !== 40) {
+            i = closeBracket + 1;
+            continue;
+        }
+        const label = text.slice(labelStart, closeBracket);
+        if (!isImage && label.length === 0) {
+            i = closeBracket + 1;
+            continue;
+        }
+        const closeParen = findMatchingParen(openParen);
+        if (closeParen === -1 || closeParen === openParen + 1) {
+            i = closeBracket + 1;
+            continue;
+        }
+        const url = text.slice(openParen + 1, closeParen);
+        out += text.slice(cursor, start) + replacer(label, url);
+        cursor = closeParen + 1;
+        i = cursor;
+    }
+
+    if (cursor === 0) {
+        return text;
+    }
+    return out + text.slice(cursor);
 }
 
 function processBlockquotes(text) {
@@ -320,6 +388,17 @@ function processTables(text) {
     return result.join('\n');
 }
 
+function splitTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith('|')) {
+        trimmed = trimmed.slice(1);
+    }
+    if (trimmed.endsWith('|')) {
+        trimmed = trimmed.slice(0, -1);
+    }
+    return trimmed.split('|').map(cell => cell.trim());
+}
+
 function renderTable(lines) {
     if (lines.length < 2) return lines.join('\n');
 
@@ -331,10 +410,8 @@ function renderTable(lines) {
         return lines.join('\n');
     }
 
-    const headers = headerLine.split('|').map(h => h.trim()).filter(h => h);
-    const rows = bodyLines.map(line =>
-        line.split('|').map(c => c.trim()).filter(c => c)
-    );
+    const headers = splitTableRow(headerLine);
+    const rows = bodyLines.map(line => splitTableRow(line));
 
     let html = '<table>\n<thead>\n<tr>';
     headers.forEach(h => {

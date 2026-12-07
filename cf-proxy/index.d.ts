@@ -9,7 +9,7 @@ export type CfProxyErrorCode =
   | 'CF_PROXY_AUTH'
   | 'CF_PROXY_UPSTREAM';
 
-export interface CfProxyConfig {
+export interface CfProxyOptions {
   readonly allowedHosts?: readonly string[];
   readonly allowedAuthHosts?: readonly string[];
   readonly dockerRegistryHosts?: readonly string[];
@@ -21,14 +21,14 @@ export interface CfProxyConfig {
   readonly allowPrivateHosts?: boolean;
 }
 
+export type CfProxyConfig = CfProxyOptions;
+
 export interface CfProxyInput {
   readonly url: string;
   readonly method?: CfProxyMethod;
   readonly headers?: Readonly<Record<string, string>>;
-  readonly config?: CfProxyConfig;
 }
 
-export type CfProxyOptions = Readonly<Record<string, never>>;
 export type CfProxyContext = Readonly<Record<string, unknown>>;
 
 export interface CfProxyResponseData {

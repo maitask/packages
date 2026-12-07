@@ -70,9 +70,94 @@
         "properties": {
           "base64": {
             "type": "string",
-            "title": "Base64"
+            "title": "Base64",
+            "description": "Base64-encoded image bytes (PNG, JPEG, GIF, WebP, BMP, or ICO) to inspect."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Parsed image format, dimensions, and header metadata.",
+            "properties": {
+              "format": {
+                "type": "string",
+                "description": "Detected image format (png, jpeg, gif, webp, bmp, ico)."
+              },
+              "mimeType": {
+                "type": "string",
+                "description": "Detected MIME type."
+              },
+              "dimensions": {
+                "type": "object",
+                "description": "Pixel width and height.",
+                "properties": {
+                  "width": {
+                    "type": "integer"
+                  },
+                  "height": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "sizeBytes": {
+                "type": "integer",
+                "description": "Decoded binary byte length."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

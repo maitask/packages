@@ -172,7 +172,7 @@ function findTagEnd(source, start) {
     for (let i = start; i < source.length; i++) {
         const char = source[i];
         if (quote) {
-            if (char === quote && source[i - 1] !== '\\') quote = null;
+            if (char === quote) quote = null;
             continue;
         }
         if (char === '"' || char === "'") {
@@ -383,22 +383,27 @@ function matchesPredicate(node, predicate, position) {
         return getNodeText(node).includes(textContains[1]);
     }
 
-    const childCompare = predicate.match(/^([A-Za-z_][\w:.-]*)\s*(=|!=|>=|<=|>|<)\s*["']?([^"']+)["']?$/);
+    const childCompare = predicate.match(/^([A-Za-z_][\w:.-]*)\s*(=|!=|>=|<=|>|<)\s*(?:["']([^"']*)["']|([^"'\s]+))$/);
     if (childCompare) {
         const child = (node._children || []).find(item => item._tag === childCompare[1]);
         if (!child) return false;
-        return compareValues(getNodeText(child), childCompare[3], childCompare[2]);
+        const target = childCompare[3] !== undefined ? childCompare[3] : childCompare[4];
+        return compareValues(getNodeText(child), target, childCompare[2]);
     }
 
     return false;
 }
 
 function compareValues(left, right, operator) {
-    const leftNumber = Number(left);
-    const rightNumber = Number(right);
+    const leftStr = String(left ?? '');
+    const rightStr = String(right ?? '');
+    const leftTrim = leftStr.trim();
+    const rightTrim = rightStr.trim();
+    const leftNumber = leftTrim !== '' ? Number(leftTrim) : Number.NaN;
+    const rightNumber = rightTrim !== '' ? Number(rightTrim) : Number.NaN;
     const numeric = Number.isFinite(leftNumber) && Number.isFinite(rightNumber);
-    const a = numeric ? leftNumber : String(left);
-    const b = numeric ? rightNumber : String(right);
+    const a = numeric ? leftNumber : leftStr;
+    const b = numeric ? rightNumber : rightStr;
 
     switch (operator) {
         case '=':
@@ -467,12 +472,33 @@ function uniqueNodes(nodes) {
 }
 
 function decodeXml(value) {
-    return String(value)
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'")
-        .replace(/&amp;/g, '&');
+    return String(value).replace(
+        /&(?:#(\d+)|#x([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));/g,
+        (match, dec, hex, named) => {
+            if (dec !== undefined) {
+                const code = Number.parseInt(dec, 10);
+                if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+                    return String.fromCodePoint(code);
+                }
+                return match;
+            }
+            if (hex !== undefined) {
+                const code = Number.parseInt(hex, 16);
+                if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+                    return String.fromCodePoint(code);
+                }
+                return match;
+            }
+            switch (named) {
+                case 'lt': return '<';
+                case 'gt': return '>';
+                case 'quot': return '"';
+                case 'apos': return "'";
+                case 'amp': return '&';
+                default: return match;
+            }
+        }
+    );
 }
 
 function invalidXPath(expression) {

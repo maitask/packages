@@ -2,6 +2,7 @@ import {
   execute,
   type CfProxyFailure,
   type CfProxyInput,
+  type CfProxyOptions,
   type CfProxyResult,
   type CfProxySuccess
 } from '../cf-proxy';
@@ -11,21 +12,22 @@ const input = {
   method: 'GET',
   headers: {
     Accept: 'application/vnd.oci.image.manifest.v1+json'
-  },
-  config: {
-    restrictPaths: true,
-    allowedPaths: ['/v2/library'],
-    maxRedirects: 4,
-    timeoutMs: 30_000,
-    maxResponseBytes: 8 * 1024 * 1024,
-    allowedHosts: ['registry-1.docker.io'],
-    allowedAuthHosts: ['auth.docker.io'],
-    dockerRegistryHosts: ['registry-1.docker.io'],
-    allowPrivateHosts: false
   }
 } as const satisfies CfProxyInput;
 
-const resultPromise: Promise<CfProxyResult> = execute(input, {}, { executionId: 'exec-1' });
+const options = {
+  restrictPaths: true,
+  allowedPaths: ['/v2/library'],
+  maxRedirects: 4,
+  timeoutMs: 30_000,
+  maxResponseBytes: 8 * 1024 * 1024,
+  allowedHosts: ['registry-1.docker.io'],
+  allowedAuthHosts: ['auth.docker.io'],
+  dockerRegistryHosts: ['registry-1.docker.io'],
+  allowPrivateHosts: false
+} as const satisfies CfProxyOptions;
+
+const resultPromise: Promise<CfProxyResult> = execute(input, options, { executionId: 'exec-1' });
 
 resultPromise.then(result => {
   if (result.success) {
@@ -44,8 +46,11 @@ resultPromise.then(result => {
 // @ts-expect-error write methods are outside the read-only contract
 execute({ url: 'https://api.github.com/repos', method: 'POST' });
 
-// @ts-expect-error legacy snake_case configuration is not supported
-execute({ url: 'https://api.github.com/repos', config: { max_redirects: 2 } });
+// @ts-expect-error untrusted input.config is rejected in favor of trusted options
+execute({ url: 'https://api.github.com/repos', config: { allowPrivateHosts: true } });
+
+// @ts-expect-error legacy snake_case options are not supported
+execute({ url: 'https://api.github.com/repos' }, { max_redirects: 2 });
 
 // @ts-expect-error unknown top-level fields are not supported
 execute({ url: 'https://api.github.com/repos', endpoint: 'https://example.com' });

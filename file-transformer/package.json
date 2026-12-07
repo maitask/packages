@@ -53,7 +53,8 @@
         "properties": {
           "data": {
             "type": "string",
-            "title": "Data"
+            "title": "Data",
+            "description": "Source document string (or JSON value) in the format declared by \"from\"."
           },
           "from": {
             "type": "string",
@@ -64,7 +65,8 @@
               "xml",
               "yaml",
               "toml"
-            ]
+            ],
+            "description": "Input serialization format: json, csv, xml, yaml, or toml."
           },
           "to": {
             "type": "string",
@@ -75,7 +77,8 @@
               "xml",
               "yaml",
               "toml"
-            ]
+            ],
+            "description": "Target serialization format: json, csv, xml, yaml, or toml."
           }
         },
         "required": [
@@ -90,32 +93,144 @@
           "csvDelimiter": {
             "type": "string",
             "title": "CSV Delimiter",
-            "default": ","
+            "default": ",",
+            "description": "Field delimiter used when parsing or emitting CSV."
           },
           "csvHeader": {
             "type": "boolean",
             "title": "Include CSV Header",
-            "default": true
+            "default": true,
+            "description": "Whether CSV input/output includes a header row."
           },
           "inferTypes": {
             "type": "boolean",
             "title": "Infer Types",
-            "default": true
+            "default": true,
+            "description": "Convert numeric, boolean, and null strings into typed values when parsing CSV."
           },
           "includeParsed": {
             "type": "boolean",
             "title": "Include Parsed Object",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Include the intermediate parsed JavaScript value alongside the serialized output."
           },
           "yamlIndent": {
             "type": "integer",
             "title": "YAML Indent",
             "default": 2,
             "x-advanced": true,
-            "minimum": 2
+            "minimum": 2,
+            "description": "Number of spaces per indentation level when emitting YAML (minimum 2)."
+          },
+          "quote": {
+            "type": "string",
+            "title": "CSV Quote",
+            "description": "Quote character for parsing and serializing CSV fields (alias for csvQuote).",
+            "default": "\"",
+            "x-advanced": true
+          },
+          "xmlRootName": {
+            "type": "string",
+            "title": "XML Root Name",
+            "description": "Root element name when serializing non-single-root data to XML.",
+            "default": "root",
+            "x-advanced": true
+          },
+          "xmlItemName": {
+            "type": "string",
+            "title": "XML Item Name",
+            "description": "Element name used for each array element when serializing arrays to XML.",
+            "default": "item",
+            "x-advanced": true
+          },
+          "xmlDeclaration": {
+            "type": "boolean",
+            "title": "XML Declaration",
+            "description": "Include the <?xml version=\"1.0\" encoding=\"UTF-8\"?> header in XML output.",
+            "default": true,
+            "x-advanced": true
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Converted document string and optional parsed structure.",
+            "properties": {
+              "from": {
+                "type": "string",
+                "description": "Input format."
+              },
+              "to": {
+                "type": "string",
+                "description": "Output format."
+              },
+              "output": {
+                "type": "string",
+                "description": "Serialized output document."
+              },
+              "parsed": {
+                "description": "Intermediate parsed value when includeParsed is true."
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "output"
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

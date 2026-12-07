@@ -243,8 +243,48 @@ function hasValidCalendarDay(parsed) {
     return false;
 }
 
+function daysInUtcMonth(year, month) {
+    return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function nextInField(values, current, min, max) {
+    if (!values) {
+        return current <= max ? Math.max(current, min) : null;
+    }
+    for (let i = 0; i < values.length; i++) {
+        if (values[i] >= current) {
+            return values[i];
+        }
+    }
+    return null;
+}
+
+function firstValidDayInMonth(year, month, minDay, domSet, dowSet) {
+    const maxDay = daysInUtcMonth(year, month);
+    if (minDay > maxDay) {
+        return null;
+    }
+    if (!domSet && !dowSet) {
+        return minDay;
+    }
+    const firstDow = new Date(Date.UTC(year, month - 1, minDay)).getUTCDay();
+    const domRestricted = domSet !== null;
+    const dowRestricted = dowSet !== null;
+
+    for (let day = minDay; day <= maxDay; day++) {
+        const dow = (firstDow + (day - minDay)) % 7;
+        const domOk = !domRestricted || domSet.has(day);
+        const dowOk = !dowRestricted || dowSet.has(dow);
+        const matched = domRestricted && dowRestricted ? (domOk || dowOk) : (domOk && dowOk);
+        if (matched) {
+            return day;
+        }
+    }
+    return null;
+}
+
 /**
- * Get next N execution times (UTC)
+ * Get next N execution times (UTC) using direct field-jump advancement
  */
 function getNextRuns(expression, count = 5, from) {
     const safeCount = Number.isFinite(Number(count)) ? Math.min(Math.max(Math.floor(Number(count)), 1), 500) : 5;
@@ -256,35 +296,163 @@ function getNextRuns(expression, count = 5, from) {
     if (Number.isNaN(start.getTime())) {
         throw new Error('Invalid reference timestamp for from');
     }
-    const runs = [];
 
-    let current = new Date(start.getTime());
+    const current = new Date(start.getTime());
     current.setUTCMilliseconds(0);
-
     if (!parsed.hasSeconds) {
         current.setUTCSeconds(0);
     }
 
-    let iterations = 0;
-    const maxIterations = parsed.hasSeconds
-        ? Math.min(safeCount * 86400, 200000)
-        : Math.min(safeCount * 366 * 24 * 60, 200000);
+    let year = current.getUTCFullYear();
+    let month = current.getUTCMonth() + 1;
+    let day = current.getUTCDate();
+    let hour = current.getUTCHours();
+    let minute = current.getUTCMinutes();
+    let second = parsed.hasSeconds ? current.getUTCSeconds() : 0;
 
-    while (runs.length < safeCount && iterations < maxIterations) {
-        iterations++;
+    const monthValues = parsed.month.values;
+    const hourValues = parsed.hours.values;
+    const minuteValues = parsed.minutes.values;
+    const secondValues = parsed.hasSeconds ? parsed.seconds.values : [0];
+    const domSet = parsed.dayOfMonth.values ? new Set(parsed.dayOfMonth.values) : null;
+    const dowSet = parsed.dayOfWeek.values ? new Set(parsed.dayOfWeek.values) : null;
 
-        if (matchesCron(current, parsed)) {
-            runs.push(new Date(current.getTime()));
+    const minMonth = monthValues ? monthValues[0] : 1;
+    const minHour = hourValues ? hourValues[0] : 0;
+    const minMinute = minuteValues ? minuteValues[0] : 0;
+    const minSecond = secondValues ? secondValues[0] : 0;
+
+    const maxYear = Math.min(275000, year + Math.max(100, safeCount * 9));
+    const maxSteps = Math.max(20000, safeCount * 100);
+    const runs = [];
+    let steps = 0;
+
+    while (runs.length < safeCount && steps < maxSteps && year <= maxYear) {
+        steps++;
+
+        const nextMonth = nextInField(monthValues, month, 1, 12);
+        if (nextMonth === null) {
+            year += 1;
+            month = minMonth;
+            day = 1;
+            hour = minHour;
+            minute = minMinute;
+            second = minSecond;
+            continue;
+        }
+        if (nextMonth !== month) {
+            month = nextMonth;
+            day = 1;
+            hour = minHour;
+            minute = minMinute;
+            second = minSecond;
+            continue;
+        }
+
+        const nextDay = firstValidDayInMonth(year, month, day, domSet, dowSet);
+        if (nextDay === null) {
+            month += 1;
+            if (month > 12) {
+                year += 1;
+                month = minMonth;
+            }
+            day = 1;
+            hour = minHour;
+            minute = minMinute;
+            second = minSecond;
+            continue;
+        }
+        if (nextDay !== day) {
+            day = nextDay;
+            hour = minHour;
+            minute = minMinute;
+            second = minSecond;
+            continue;
+        }
+
+        const nextHour = nextInField(hourValues, hour, 0, 23);
+        if (nextHour === null) {
+            day += 1;
+            hour = minHour;
+            minute = minMinute;
+            second = minSecond;
+            continue;
+        }
+        if (nextHour !== hour) {
+            hour = nextHour;
+            minute = minMinute;
+            second = minSecond;
+            continue;
+        }
+
+        const nextMinute = nextInField(minuteValues, minute, 0, 59);
+        if (nextMinute === null) {
+            hour += 1;
+            minute = minMinute;
+            second = minSecond;
+            if (hour > 23) {
+                hour = minHour;
+                day += 1;
+            }
+            continue;
+        }
+        if (nextMinute !== minute) {
+            minute = nextMinute;
+            second = minSecond;
+            continue;
         }
 
         if (parsed.hasSeconds) {
-            current.setUTCSeconds(current.getUTCSeconds() + 1);
+            const nextSecond = nextInField(secondValues, second, 0, 59);
+            if (nextSecond === null) {
+                minute += 1;
+                second = minSecond;
+                if (minute > 59) {
+                    minute = minMinute;
+                    hour += 1;
+                    if (hour > 23) {
+                        hour = minHour;
+                        day += 1;
+                    }
+                }
+                continue;
+            }
+            if (nextSecond !== second) {
+                second = nextSecond;
+                continue;
+            }
+        }
+
+        runs.push(new Date(Date.UTC(year, month - 1, day, hour, minute, second)).toISOString());
+
+        if (parsed.hasSeconds) {
+            second += 1;
+            if (second > 59) {
+                second = minSecond;
+                minute += 1;
+                if (minute > 59) {
+                    minute = minMinute;
+                    hour += 1;
+                    if (hour > 23) {
+                        hour = minHour;
+                        day += 1;
+                    }
+                }
+            }
         } else {
-            current.setUTCMinutes(current.getUTCMinutes() + 1);
+            minute += 1;
+            if (minute > 59) {
+                minute = minMinute;
+                hour += 1;
+                if (hour > 23) {
+                    hour = minHour;
+                    day += 1;
+                }
+            }
         }
     }
 
-    return runs.map(d => d.toISOString());
+    return runs;
 }
 
 /**

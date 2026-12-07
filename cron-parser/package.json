@@ -70,7 +70,8 @@
         "properties": {
           "expression": {
             "type": "string",
-            "title": "Expression"
+            "title": "Expression",
+            "description": "Standard 5-field (minute..day-of-week) or 6-field (with leading seconds) cron expression."
           }
         },
         "required": [
@@ -89,19 +90,97 @@
               "validate",
               "describe"
             ],
-            "default": "parse"
+            "default": "parse",
+            "description": "Action to execute: parse fields, compute next UTC runs, validate syntax, or describe in English."
           },
           "count": {
             "type": "integer",
             "title": "Count",
             "default": 5,
-            "minimum": 1
+            "minimum": 1,
+            "description": "Number of upcoming UTC execution timestamps to compute for the \"next\" operation (1 to 500)."
           },
           "from": {
             "type": "string",
-            "title": "From"
+            "title": "From",
+            "description": "Optional ISO-8601 reference timestamp from which to calculate next runs (defaults to current UTC time)."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Cron operation output.",
+            "properties": {
+              "expression": {
+                "type": "string",
+                "description": "Normalized cron expression."
+              },
+              "operation": {
+                "type": "string",
+                "description": "Executed operation (parse, next, validate, describe)."
+              },
+              "result": {
+                "description": "Parsed cron fields, array of next ISO-8601 UTC timestamps, validation object, or human-readable description."
+              }
+            },
+            "required": [
+              "expression",
+              "operation",
+              "result"
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

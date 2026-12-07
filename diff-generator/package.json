@@ -71,12 +71,14 @@
           "old": {
             "type": "object",
             "title": "Old",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Baseline value (object, array, or text string) to compare from."
           },
           "new": {
             "type": "object",
             "title": "New",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Updated value (object, array, or text string) to compare to."
           }
         },
         "required": [
@@ -96,9 +98,80 @@
               "text",
               "array"
             ],
-            "default": "auto"
+            "default": "auto",
+            "description": "Comparison algorithm: auto-detect, json object diff, line-by-line text diff, or multiset array diff."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether diff computation succeeded."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "json",
+              "text",
+              "array"
+            ],
+            "description": "Effective diff mode."
+          },
+          "hasChanges": {
+            "type": "boolean",
+            "description": "True when any difference was detected."
+          },
+          "summary": {
+            "type": "object",
+            "description": "Counts of added, removed, modified, and unchanged entries.",
+            "additionalProperties": true
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Field-level JSON diff entries (json mode)."
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Line-by-line Myers diff operations (text mode)."
+          },
+          "added": {
+            "type": "array",
+            "description": "Added elements (array mode)."
+          },
+          "removed": {
+            "type": "array",
+            "description": "Removed elements (array mode)."
+          },
+          "unchanged": {
+            "type": "array",
+            "description": "Matched elements preserving duplicates (array mode)."
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object on failure."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata.",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

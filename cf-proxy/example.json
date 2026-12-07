@@ -4,13 +4,13 @@
     "method": "GET",
     "headers": {
       "Accept": "application/vnd.oci.image.manifest.v1+json"
-    },
-    "config": {
-      "restrictPaths": true,
-      "allowedPaths": ["/v2/library"],
-      "maxRedirects": 4,
-      "timeoutMs": 30000,
-      "maxResponseBytes": 8388608
     }
+  },
+  "options": {
+    "restrictPaths": true,
+    "allowedPaths": ["/v2/library"],
+    "maxRedirects": 4,
+    "timeoutMs": 30000,
+    "maxResponseBytes": 8388608
   }
 }

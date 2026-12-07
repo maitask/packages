@@ -53,23 +53,27 @@
           "url": {
             "type": "string",
             "title": "Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "GraphQL HTTP/HTTPS endpoint URL."
           },
           "query": {
             "type": "string",
-            "title": "Query"
+            "title": "Query",
+            "description": "GraphQL query or mutation document string."
           },
           "variables": {
             "type": "object",
             "title": "Variables",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Optional JSON object of GraphQL operation variables."
           },
           "timeoutMs": {
             "type": "integer",
             "title": "Timeout Ms",
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "Optional per-request timeout hint (options.timeoutMs takes precedence)."
           }
         },
         "required": [
@@ -83,13 +87,15 @@
           "tokenSecret": {
             "type": "string",
             "title": "Bearer Token Secret Name",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Secret name in trusted context.secrets providing the Authorization bearer token."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// GraphQL endpoints."
           },
           "timeoutMs": {
             "type": "integer",
@@ -97,15 +103,94 @@
             "default": 30000,
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "Request timeout in milliseconds."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback hosts."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "GraphQL execution response envelope.",
+            "properties": {
+              "data": {
+                "description": "GraphQL response data payload."
+              },
+              "errors": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "GraphQL errors array (empty on success)."
+              },
+              "extensions": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "description": "Optional GraphQL extensions."
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

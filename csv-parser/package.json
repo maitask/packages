@@ -76,16 +76,19 @@
         "properties": {
           "text": {
             "type": "string",
-            "title": "Text"
+            "title": "Text",
+            "description": "Raw CSV/TSV text content to parse."
           },
           "path": {
             "type": "string",
-            "title": "Path"
+            "title": "Path",
+            "description": "Optional file path hint used to infer delimiter from extension (for example, .tsv)."
           },
           "base64": {
             "type": "string",
             "title": "Base64",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Base64-encoded UTF-8 CSV content (alternative to text)."
           }
         }
       },
@@ -95,25 +98,136 @@
           "delimiter": {
             "type": "string",
             "title": "Delimiter",
-            "default": ","
+            "default": ",",
+            "description": "Field separator character (defaults to \",\" or tab for .tsv inputs)."
           },
           "headers": {
-            "type": "boolean",
+            "type": [
+              "boolean",
+              "array"
+            ],
             "title": "Headers",
+            "description": "Treat the first row as column headers (true/false), or provide an explicit array of column names.",
+            "items": {
+              "type": "string"
+            },
             "default": true,
             "x-advanced": true
           },
           "trimValues": {
             "type": "boolean",
             "title": "Trim Values",
-            "default": true
+            "default": true,
+            "description": "Strip leading and trailing whitespace from parsed field values."
           },
           "skipEmpty": {
             "type": "boolean",
             "title": "Skip Empty",
-            "default": true
+            "default": true,
+            "description": "Ignore completely empty lines while parsing."
+          },
+          "quote": {
+            "type": "string",
+            "title": "Quote",
+            "description": "Quote character used to enclose CSV fields containing delimiters or newlines.",
+            "default": "\"",
+            "x-advanced": true
+          },
+          "escape": {
+            "type": "string",
+            "title": "Escape",
+            "description": "Escape character used inside quoted CSV fields (defaults to the quote character).",
+            "default": "\"",
+            "x-advanced": true
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether CSV parsing succeeded."
+          },
+          "parser": {
+            "type": "string",
+            "description": "Parser identifier ('csv')."
+          },
+          "format": {
+            "type": "string",
+            "description": "Detected delimited format (csv, tsv, csv-semicolon, csv-pipe)."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resolved unique column header names."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": [
+                "object",
+                "array"
+              ]
+            },
+            "description": "Parsed data rows."
+          },
+          "statistics": {
+            "type": "object",
+            "description": "Row/column counts, headers, format, and inferred column types.",
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, headers, format, delimiter, and version.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "headers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "format": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

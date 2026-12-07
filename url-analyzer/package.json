@@ -71,7 +71,8 @@
           "url": {
             "type": "string",
             "title": "Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "URL string to parse, validate, normalize, inspect query parameters, or analyze."
           }
         },
         "required": [
@@ -91,9 +92,45 @@
               "query",
               "analyze"
             ],
-            "default": "parse"
+            "default": "parse",
+            "description": "URL operation to execute: parse, validate, normalize, query, or analyze."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether URL analysis succeeded."
+          },
+          "url": {
+            "type": "string",
+            "description": "Input URL."
+          },
+          "operation": {
+            "type": "string",
+            "description": "Executed operation (parse, validate, normalize, query, analyze)."
+          },
+          "result": {
+            "description": "Parsed URL components, validation result, normalized string, query map, or security analysis."
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object on failure."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata.",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

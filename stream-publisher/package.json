@@ -89,7 +89,8 @@
           "url": {
             "type": "string",
             "title": "Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "Destination HTTP/HTTPS endpoint accepting chunked NDJSON or SSE streams."
           },
           "mode": {
             "type": "string",
@@ -98,15 +99,18 @@
               "chunked",
               "sse"
             ],
-            "default": "chunked"
+            "default": "chunked",
+            "description": "Wire framing format: \"chunked\" (NDJSON lines) or \"sse\" (Server-Sent Events)."
           },
           "event_name": {
             "type": "string",
-            "title": "Event name"
+            "title": "Event name",
+            "description": "Event type name emitted on SSE frames when mode is \"sse\"."
           },
           "tokenSecret": {
             "type": "string",
-            "title": "Token Secret"
+            "title": "Token Secret",
+            "description": "Secret name in trusted context.secrets used as the Authorization bearer token."
           },
           "headers": {
             "type": "object",
@@ -114,7 +118,8 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Additional HTTP headers sent with the publish request."
           },
           "timeoutMs": {
             "type": "integer",
@@ -122,23 +127,100 @@
             "minimum": 1,
             "maximum": 120000,
             "default": 30000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "HTTP request timeout in milliseconds."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// stream endpoints."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback endpoints."
           }
         },
         "required": [
           "url"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Stream delivery preview and transport summary.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "description": "Preview of up to 20 published event items."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Mode, eventCount, HTTP status, and payload bytes.",
+                "additionalProperties": true
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "mode": {
+                "type": "string"
+              },
+              "endpoint": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
         ]
       }
     }

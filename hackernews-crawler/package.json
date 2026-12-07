@@ -35,19 +35,22 @@
               "show",
               "job"
             ],
-            "default": "top"
+            "default": "top",
+            "description": "Hacker News feed category to crawl: top, best, new, ask, show, or job."
           },
           "limit": {
             "type": "integer",
             "title": "Story count",
             "minimum": 1,
             "maximum": 100,
-            "default": 30
+            "default": 30,
+            "description": "Maximum number of stories to retrieve (1 to 100)."
           },
           "includeComments": {
             "type": "boolean",
             "title": "Include comments",
-            "default": false
+            "default": false,
+            "description": "Fetch nested comment trees for each story."
           },
           "commentLimit": {
             "type": "integer",
@@ -55,7 +58,8 @@
             "minimum": 0,
             "maximum": 100,
             "default": 5,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum child comments fetched per parent node when includeComments is enabled."
           },
           "commentDepth": {
             "type": "integer",
@@ -63,7 +67,8 @@
             "minimum": 0,
             "maximum": 10,
             "default": 1,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum comment recursion depth when includeComments is enabled."
           }
         }
       },
@@ -74,7 +79,8 @@
             "type": "string",
             "title": "API Base URL",
             "format": "uri",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom Hacker News Firebase-compatible API base URL override."
           },
           "timeoutMs": {
             "type": "integer",
@@ -82,15 +88,110 @@
             "minimum": 1000,
             "maximum": 120000,
             "default": 30000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Per-request HTTP timeout in milliseconds."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing API requests to private or loopback hosts."
+          },
+          "maxItemsFetched": {
+            "type": "integer",
+            "title": "Max Items Fetched",
+            "description": "Hard upper bound on total Hacker News API item requests (stories plus comments) per execution.",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 500,
+            "x-advanced": true
+          },
+          "retries": {
+            "type": "integer",
+            "title": "Retries",
+            "description": "Maximum retry attempts per item fetch on transient HTTP 408/429/5xx or network failures.",
+            "minimum": 0,
+            "maximum": 3,
+            "default": 2,
             "x-advanced": true
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Crawled Hacker News stories and optional nested comment trees.",
+            "properties": {
+              "storyType": {
+                "type": "string",
+                "description": "Crawled Hacker News feed type."
+              },
+              "totalStories": {
+                "type": "integer",
+                "description": "Number of returned stories."
+              },
+              "stories": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Normalized story objects."
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     },
     "locales": {

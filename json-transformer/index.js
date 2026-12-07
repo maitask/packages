@@ -140,11 +140,19 @@ function parseJsonPath(path) {
             inBracket = true;
         } else if (char === ']') {
             if (inBracket && current) {
-                const num = parseInt(current);
-                if (!isNaN(num)) {
-                    tokens.push({ type: 'index', value: num });
+                const trimmed = current.trim();
+                if (/^-?\d+$/.test(trimmed)) {
+                    tokens.push({ type: 'index', value: Number.parseInt(trimmed, 10) });
+                } else if (trimmed === '*') {
+                    tokens.push({ type: 'wildcard' });
                 } else {
-                    tokens.push({ type: 'property', value: current.replace(/['"]/g, '') });
+                    const unquoted =
+                        trimmed.length >= 2 &&
+                        ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+                            (trimmed.startsWith("'") && trimmed.endsWith("'")))
+                            ? trimmed.slice(1, -1)
+                            : trimmed;
+                    tokens.push({ type: 'property', value: unquoted });
                 }
                 current = '';
             }
@@ -187,6 +195,7 @@ function evaluatePath(data, tokens) {
 
     for (const token of tokens) {
         const next = [];
+        const recursiveSeen = token.type === 'recursive' ? new WeakSet() : null;
 
         for (const item of current) {
             if (item === null || item === undefined) {
@@ -224,7 +233,7 @@ function evaluatePath(data, tokens) {
                     break;
 
                 case 'recursive':
-                    collectRecursive(item, next, new WeakSet());
+                    collectRecursive(item, next, recursiveSeen);
                     break;
             }
         }
@@ -236,7 +245,7 @@ function evaluatePath(data, tokens) {
 }
 
 /**
- * Collect all values recursively
+ * Collect the root object and all nested values recursively
  */
 function collectRecursive(obj, result, seen = new WeakSet()) {
     if (obj === null || typeof obj !== 'object') {
@@ -246,18 +255,25 @@ function collectRecursive(obj, result, seen = new WeakSet()) {
         return;
     }
     seen.add(obj);
+    result.push(obj);
 
     if (Array.isArray(obj)) {
         for (const item of obj) {
-            result.push(item);
-            collectRecursive(item, result, seen);
+            if (item !== null && typeof item === 'object') {
+                collectRecursive(item, result, seen);
+            } else {
+                result.push(item);
+            }
         }
     } else {
         for (const key of Object.keys(obj)) {
             if (!Object.hasOwn(obj, key) || !isSafePathKey(key)) continue;
             const value = obj[key];
-            result.push(value);
-            collectRecursive(value, result, seen);
+            if (value !== null && typeof value === 'object') {
+                collectRecursive(value, result, seen);
+            } else {
+                result.push(value);
+            }
         }
     }
 }

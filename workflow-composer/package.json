@@ -59,7 +59,8 @@
         "properties": {
           "description": {
             "type": "string",
-            "title": "Description"
+            "title": "Description",
+            "description": "Natural-language description of the workflow automation to draft."
           },
           "catalog": {
             "type": "array",
@@ -101,7 +102,8 @@
               },
               "additionalProperties": true
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Allowed Maitask package catalog entries that generated nodes may reference."
           },
           "language": {
             "type": "string",
@@ -110,7 +112,8 @@
               "zh-CN",
               "en"
             ],
-            "default": "zh-CN"
+            "default": "zh-CN",
+            "description": "Language for generated node names, summaries, and explanations (\"zh-CN\" or \"en\")."
           }
         },
         "required": [
@@ -123,17 +126,20 @@
           "apiKey": {
             "type": "string",
             "title": "API key",
-            "format": "password"
+            "format": "password",
+            "description": "OpenAI-compatible API key (falls back to trusted runtime secrets)."
           },
           "baseUrl": {
             "type": "string",
             "title": "API base URL",
-            "format": "uri"
+            "format": "uri",
+            "description": "OpenAI-compatible API base URL."
           },
           "model": {
             "type": "string",
             "title": "Model",
-            "default": "gpt-5.5"
+            "default": "gpt-4o-mini",
+            "description": "LLM model identifier used to compose the workflow graph."
           },
           "language": {
             "type": "string",
@@ -142,7 +148,8 @@
               "zh-CN",
               "en"
             ],
-            "default": "zh-CN"
+            "default": "zh-CN",
+            "description": "Preferred output language override (\"zh-CN\" or \"en\")."
           },
           "temperature": {
             "type": "number",
@@ -150,7 +157,8 @@
             "minimum": 0,
             "maximum": 2,
             "x-advanced": true,
-            "default": 0.2
+            "default": 0.2,
+            "description": "Sampling temperature for workflow drafting (0 to 2)."
           },
           "maxTokens": {
             "type": "integer",
@@ -158,7 +166,8 @@
             "x-advanced": true,
             "minimum": 512,
             "maximum": 8192,
-            "default": 3500
+            "default": 3500,
+            "description": "Maximum completion tokens for the drafted workflow JSON."
           },
           "timeoutMs": {
             "type": "integer",
@@ -166,7 +175,8 @@
             "minimum": 1000,
             "maximum": 180000,
             "default": 90000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Total AI request timeout in milliseconds."
           },
           "retries": {
             "type": "integer",
@@ -174,21 +184,107 @@
             "minimum": 0,
             "maximum": 3,
             "default": 1,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum retry attempts on transient upstream failures."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback AI endpoints."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// AI endpoints."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Reviewable workflow graph draft requiring explicit user confirmation before creation.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Standardized draft deliverable item."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Node and edge count summary.",
+                "additionalProperties": true
+              },
+              "draft": {
+                "type": "object",
+                "description": "Structured workflow definition (name, description, nodes, edges, notes).",
+                "additionalProperties": true
+              },
+              "usage": {
+                "type": "object",
+                "description": "Normalized LLM token usage.",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

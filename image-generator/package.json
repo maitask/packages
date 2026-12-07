@@ -54,7 +54,8 @@
         "properties": {
           "prompt": {
             "type": "string",
-            "title": "Prompt"
+            "title": "Prompt",
+            "description": "Text prompt describing the image to generate."
           },
           "provider": {
             "type": "string",
@@ -63,17 +64,20 @@
               "openai",
               "stability"
             ],
-            "default": "openai"
+            "default": "openai",
+            "description": "Image generation provider (\"openai\" or \"stability\")."
           },
           "model": {
             "type": "string",
             "title": "Model",
-            "default": "dall-e-3"
+            "default": "dall-e-3",
+            "description": "Provider image model identifier (for example, dall-e-3)."
           },
           "size": {
             "type": "string",
             "title": "Size",
-            "default": "1024x1024"
+            "default": "1024x1024",
+            "description": "Requested image dimensions (for example, \"1024x1024\")."
           }
         },
         "required": [
@@ -90,12 +94,14 @@
               "openai",
               "stability"
             ],
-            "default": "openai"
+            "default": "openai",
+            "description": "Trusted provider override (\"openai\" or \"stability\")."
           },
           "apiKey": {
             "type": "string",
             "title": "API Key",
-            "format": "password"
+            "format": "password",
+            "description": "Provider API key (falls back to trusted runtime secrets)."
           },
           "timeoutMs": {
             "type": "integer",
@@ -103,9 +109,86 @@
             "default": 30000,
             "x-advanced": true,
             "minimum": 1000,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "HTTP request timeout in milliseconds."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Generated image metadata and URL or Base64 payload.",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "description": "Provider that generated the image."
+              },
+              "prompt": {
+                "type": "string",
+                "description": "Prompt submitted to the provider."
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Generated image descriptors."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

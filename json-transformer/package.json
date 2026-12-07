@@ -83,7 +83,8 @@
             "items": {
               "type": "object",
               "additionalProperties": true
-            }
+            },
+            "description": "Input JSON value, array, object, or serialized JSON string to transform."
           }
         }
       },
@@ -101,23 +102,27 @@
               "flatten",
               "unflatten"
             ],
-            "default": "query"
+            "default": "query",
+            "description": "Transformation operation: query, map, filter, extract, flatten, or unflatten."
           },
           "condition": {
             "type": "object",
             "title": "Condition",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Filter predicate object supporting equality and $eq/$ne/$gt/$gte/$lt/$lte/$in/$nin/$exists/$regex operators."
           },
           "path": {
             "type": "string",
             "title": "JSONPath",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "JSONPath expression for the \"query\" operation (supports $, $.prop, $[0], $.*, $..prop)."
           },
           "mapping": {
             "type": "object",
             "title": "Mapping",
             "additionalProperties": true,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Target-key to source dot-path mapping object for the \"map\" operation."
           },
           "fields": {
             "type": "array",
@@ -125,15 +130,77 @@
             "items": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "List of dot-notation field paths to keep for the \"extract\" operation."
           },
           "separator": {
             "type": "string",
             "title": "Separator",
             "default": ".",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Delimiter used between nested keys in \"flatten\" and \"unflatten\" operations."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "operation": {
+            "type": "string",
+            "description": "Executed JSON transformation operation."
+          },
+          "data": {
+            "description": "Transformed JSON output value (object, array, or scalar depending on operation)."
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

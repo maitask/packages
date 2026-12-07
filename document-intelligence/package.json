@@ -62,11 +62,13 @@
         "properties": {
           "text": {
             "type": "string",
-            "title": "Text"
+            "title": "Text",
+            "description": "Single document text content to analyze when documents array is not provided."
           },
           "title": {
             "type": "string",
-            "title": "Title"
+            "title": "Title",
+            "description": "Optional title for the single input document."
           },
           "documents": {
             "type": "array",
@@ -87,7 +89,8 @@
                   "title": "URL"
                 }
               }
-            }
+            },
+            "description": "Array of source documents, each with text and optional title and URL."
           }
         }
       },
@@ -102,7 +105,8 @@
               "classify",
               "extract"
             ],
-            "default": "summarize"
+            "default": "summarize",
+            "description": "Analysis task to perform: summarize, classify, or extract structured fields."
           },
           "language": {
             "type": "string",
@@ -111,7 +115,8 @@
               "zh-CN",
               "en"
             ],
-            "default": "zh-CN"
+            "default": "zh-CN",
+            "description": "Output language for the generated deliverable (\"zh-CN\" or \"en\")."
           },
           "labels": {
             "type": "array",
@@ -119,13 +124,15 @@
             "items": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Allowed classification labels when task is \"classify\"."
           },
           "schema": {
             "type": "object",
             "title": "Schema",
             "additionalProperties": true,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Target JSON schema describing fields to extract when task is \"extract\"."
           },
           "ai": {
             "type": "object",
@@ -144,7 +151,7 @@
               "model": {
                 "type": "string",
                 "title": "Model",
-                "default": "gpt-5.5"
+                "default": "gpt-4o-mini"
               },
               "temperature": {
                 "type": "number",
@@ -162,7 +169,8 @@
                 "maximum": 8192,
                 "default": 1600
               }
-            }
+            },
+            "description": "Model and OpenAI-compatible provider settings (apiKey, baseUrl, model, temperature, maxTokens)."
           },
           "output": {
             "type": "object",
@@ -181,7 +189,8 @@
                 "maximum": 20000,
                 "default": 4000
               }
-            }
+            },
+            "description": "Deliverable formatting options including source citations and character budget."
           },
           "timeoutMs": {
             "type": "integer",
@@ -189,7 +198,8 @@
             "minimum": 1000,
             "maximum": 180000,
             "default": 60000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Total AI request timeout in milliseconds."
           },
           "retries": {
             "type": "integer",
@@ -197,21 +207,140 @@
             "minimum": 0,
             "maximum": 4,
             "default": 1,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum retry attempts on transient upstream failures."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback AI endpoints."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// AI endpoints."
+          },
+          "apiKey": {
+            "type": "string",
+            "title": "API Key",
+            "description": "Top-level OpenAI-compatible API key shortcut (alternative to options.ai.apiKey or context secrets).",
+            "format": "password",
+            "x-advanced": true
+          },
+          "baseUrl": {
+            "type": "string",
+            "title": "Base URL",
+            "description": "Top-level OpenAI-compatible API base URL shortcut (alternative to options.ai.baseUrl).",
+            "format": "uri",
+            "x-advanced": true
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "Top-level model name shortcut (alternative to options.ai.model).",
+            "default": "gpt-4o-mini",
             "x-advanced": true
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Source citations referenced in the deliverable."
+          },
+          "data": {
+            "type": "object",
+            "description": "Structured document intelligence deliverable and channel message.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Standardized deliverable item list."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Execution metrics summary.",
+                "additionalProperties": true
+              },
+              "deliverable": {
+                "type": "object",
+                "description": "Structured title, body, labels, fields, and sources.",
+                "additionalProperties": true
+              },
+              "message": {
+                "type": "string",
+                "description": "Formatted channel message with source links."
+              },
+              "usage": {
+                "type": "object",
+                "description": "Normalized LLM token usage.",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

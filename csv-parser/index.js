@@ -15,7 +15,19 @@
  * @license MIT
  */
 
-const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+const BASE64_LOOKUP = (() => {
+    const table = new Int8Array(128).fill(-1);
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    for (let i = 0; i < chars.length; i += 1) {
+        table[chars.charCodeAt(i)] = i;
+    }
+    return table;
+})();
+
+const RE_INTEGER = /^\d+$/;
+const RE_NUMBER = /^\d*\.?\d+$/;
+const RE_BOOLEAN = /^(?:true|false)$/i;
+const RE_DATE = /^\d{4}-\d{2}-\d{2}/;
 
 /**
  * Main execution function for CSV parsing
@@ -38,8 +50,7 @@ function execute(input, options = {}, context = {}) {
             return createEmptyResponse(input, config);
         }
 
-        const normalized = normalizeNewlines(text);
-        const rawRows = parseCsvContent(normalized, config);
+        const rawRows = parseCsvContent(text, config);
 
         if (!rawRows.length) {
             return createEmptyResponse(input, config);
@@ -47,22 +58,29 @@ function execute(input, options = {}, context = {}) {
 
         const { headers, dataRows } = processRowsAndHeaders(rawRows, config);
         const validatedData = validateAndTransformData(dataRows, headers, config);
+        const format = detectFormat(config.delimiter);
+        const dataTypes = inferColumnTypes(validatedData.rows, headers);
 
         return {
             success: true,
             parser: 'csv',
-            format: detectFormat(config.delimiter),
+            format,
             headers,
             rows: validatedData.rows,
             statistics: {
+                format,
+                headers,
                 totalRows: validatedData.rows.length,
                 totalColumns: headers.length,
                 sourceRows: rawRows.length,
                 skippedRows: rawRows.length - validatedData.rows.length - (config.headers === true ? 1 : 0),
                 emptyColumns: headers.filter(h => h.startsWith('column_')).length,
-                dataTypes: inferColumnTypes(validatedData.rows, headers)
+                dataTypes
             },
             metadata: {
+                package: '@maitask/csv-parser',
+                format,
+                headers,
                 path: input?.path || null,
                 size: input?.size || null,
                 extension: input?.extension || detectExtension(input?.path),
@@ -86,6 +104,7 @@ function execute(input, options = {}, context = {}) {
                 details: error.details || null
             },
             metadata: {
+                package: '@maitask/csv-parser',
                 parsedAt: new Date().toISOString(),
                 version: '0.1.1'
             }
@@ -146,14 +165,17 @@ function detectExtension(path) {
  * Create empty response for no data
  */
 function createEmptyResponse(input, config) {
+    const format = detectFormat(config.delimiter);
     return {
         success: true,
         parser: 'csv',
-        format: detectFormat(config.delimiter),
+        format,
         headers: [],
         rows: [],
         data: [],
         statistics: {
+            format,
+            headers: [],
             totalRows: 0,
             totalColumns: 0,
             sourceRows: 0,
@@ -162,6 +184,9 @@ function createEmptyResponse(input, config) {
             dataTypes: {}
         },
         metadata: {
+            package: '@maitask/csv-parser',
+            format,
+            headers: [],
             path: input?.path || null,
             extension: input?.extension || detectExtension(input?.path),
             encoding: 'utf-8',
@@ -174,6 +199,34 @@ function createEmptyResponse(input, config) {
     };
 }
 
+function deduplicateHeaders(rawHeaders) {
+    const seen = new Set();
+    const counts = Object.create(null);
+    const out = new Array(rawHeaders.length);
+    for (let i = 0; i < rawHeaders.length; i += 1) {
+        const base = rawHeaders[i];
+        if (!isSafeKey(base)) {
+            throw new Error(`Unsafe CSV column header: ${base}`);
+        }
+        if (!seen.has(base)) {
+            seen.add(base);
+            counts[base] = 1;
+            out[i] = base;
+            continue;
+        }
+        let suffix = (counts[base] || 1) + 1;
+        let candidate = `${base}_${suffix}`;
+        while (seen.has(candidate) || !isSafeKey(candidate)) {
+            suffix += 1;
+            candidate = `${base}_${suffix}`;
+        }
+        counts[base] = suffix;
+        seen.add(candidate);
+        out[i] = candidate;
+    }
+    return out;
+}
+
 /**
  * Process rows and extract/generate headers
  */
@@ -183,28 +236,29 @@ function processRowsAndHeaders(rawRows, config) {
 
     if (Array.isArray(config.headers)) {
         // Custom headers provided
-        headers = config.headers.map(h => String(h ?? ''));
-        for (const header of headers) {
-            if (!isSafeKey(header)) {
-                throw new Error(`Unsafe CSV column header: ${header}`);
-            }
-        }
+        const baseHeaders = config.headers.map((h, index) => {
+            const text = String(h ?? '').trim();
+            return text || `column_${index + 1}`;
+        });
+        headers = deduplicateHeaders(baseHeaders);
         dataRows = rawRows;
     } else if (config.headers === true && rawRows.length > 0) {
         // Use first row as headers
         const headerRow = rawRows[0];
-        headers = headerRow.map((header, index) => {
+        const baseHeaders = headerRow.map((header, index) => {
             const cleaned = header && typeof header === 'string' ? header.trim() : '';
-            const finalHeader = cleaned || `column_${index + 1}`;
-            if (!isSafeKey(finalHeader)) {
-                throw new Error(`Unsafe CSV column header: ${finalHeader}`);
-            }
-            return finalHeader;
+            return cleaned || `column_${index + 1}`;
         });
+        headers = deduplicateHeaders(baseHeaders);
         dataRows = rawRows.slice(1);
     } else {
-        // Generate numeric headers
-        const maxColumns = Math.max(...rawRows.map(row => row.length));
+        // Generate numeric headers without spread stack overflow
+        let maxColumns = 0;
+        for (let i = 0; i < rawRows.length; i += 1) {
+            if (rawRows[i].length > maxColumns) {
+                maxColumns = rawRows[i].length;
+            }
+        }
         headers = Array.from({ length: maxColumns }, (_, i) => `column_${i + 1}`);
         dataRows = rawRows;
     }
@@ -217,8 +271,10 @@ function processRowsAndHeaders(rawRows, config) {
  */
 function validateAndTransformData(dataRows, headers, config) {
     const processedRows = [];
+    const colCount = headers.length;
+    const sourceOffset = config.headers === true ? 2 : 1;
 
-    for (let rowIndex = 0; rowIndex < dataRows.length; rowIndex++) {
+    for (let rowIndex = 0; rowIndex < dataRows.length; rowIndex += 1) {
         const row = dataRows[rowIndex];
 
         // Skip empty rows if configured
@@ -226,29 +282,25 @@ function validateAndTransformData(dataRows, headers, config) {
             continue;
         }
 
-        const record = {};
+        const record = Object.create(null);
 
-        // Process each column
-        for (let colIndex = 0; colIndex < headers.length; colIndex++) {
+        // Process each column with direct null-prototype assignment
+        for (let colIndex = 0; colIndex < colCount; colIndex += 1) {
             const header = headers[colIndex];
-            if (header === '__proto__' || header === 'constructor' || header === 'prototype') {
-                throw new Error(`Unsafe CSV column header: ${header}`);
-            }
             let value = row[colIndex];
 
-            // Handle missing values
             if (value === undefined || value === null) {
                 value = '';
             } else if (typeof value === 'string' && config.trimValues) {
                 value = value.trim();
             }
 
-            Object.defineProperty(record, header, { value, enumerable: true, writable: true, configurable: true });
+            record[header] = value;
         }
 
         // Add row metadata
         record.__row = rowIndex + 1;
-        record.__sourceRow = rowIndex + (config.headers === true ? 2 : 1);
+        record.__sourceRow = rowIndex + sourceOffset;
 
         processedRows.push(record);
     }
@@ -260,31 +312,57 @@ function validateAndTransformData(dataRows, headers, config) {
  * Check if row is empty
  */
 function isEmptyRow(row) {
-    return !row || row.every(cell => !cell || (typeof cell === 'string' && cell.trim() === ''));
+    if (!row) return true;
+    for (let i = 0; i < row.length; i += 1) {
+        const cell = row[i];
+        if (cell && (typeof cell !== 'string' || cell.trim() !== '')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
- * Infer data types for columns
+ * Infer data types for columns in a single pass
  */
 function inferColumnTypes(rows, headers) {
+    const colCount = headers.length;
+    const flags = new Uint8Array(colCount);
+    const hasValue = new Uint8Array(colCount);
+    flags.fill(15); // bit 1: int, bit 2: number, bit 4: boolean, bit 8: date
+
+    for (let r = 0; r < rows.length; r += 1) {
+        const row = rows[r];
+        if (!row) continue;
+        for (let c = 0; c < colCount; c += 1) {
+            const header = headers[c];
+            const val = row[header];
+            if (val === '' || val == null) continue;
+            hasValue[c] = 1;
+            let f = flags[c];
+            if (f === 0) continue;
+            const text = typeof val === 'string' ? val : String(val);
+            if ((f & 1) && !RE_INTEGER.test(text)) f &= ~1;
+            if ((f & 2) && !RE_NUMBER.test(text)) f &= ~2;
+            if ((f & 4) && !RE_BOOLEAN.test(text)) f &= ~4;
+            if ((f & 8) && !RE_DATE.test(text)) f &= ~8;
+            flags[c] = f;
+        }
+    }
+
     const types = Object.create(null);
-
-    for (const header of headers) {
+    for (let c = 0; c < colCount; c += 1) {
+        const header = headers[c];
         if (!isSafeKey(header)) continue;
-        const values = rows.map(row => (row && Object.hasOwn(row, header) ? row[header] : undefined)).filter(v => v !== '' && v != null);
-
-        if (values.length === 0) {
+        if (!hasValue[c]) {
             types[header] = 'empty';
-        } else if (values.every(v => /^\d+$/.test(v))) {
-            types[header] = 'integer';
-        } else if (values.every(v => /^\d*\.?\d+$/.test(v))) {
-            types[header] = 'number';
-        } else if (values.every(v => /^(true|false)$/i.test(v))) {
-            types[header] = 'boolean';
-        } else if (values.every(v => /^\d{4}-\d{2}-\d{2}/.test(v))) {
-            types[header] = 'date';
         } else {
-            types[header] = 'string';
+            const f = flags[c];
+            if (f & 1) types[header] = 'integer';
+            else if (f & 2) types[header] = 'number';
+            else if (f & 4) types[header] = 'boolean';
+            else if (f & 8) types[header] = 'date';
+            else types[header] = 'string';
         }
     }
 
@@ -368,6 +446,13 @@ function parseCsvContent(text, config) {
             continue;
         }
 
+        // Normalize CRLF/CR inside quotes without a separate full-string pass
+        if (char === '\r' && inQuotes) {
+            currentCell += '\n';
+            i += nextChar === '\n' ? 2 : 1;
+            continue;
+        }
+
         // Regular character
         currentCell += char;
         i++;
@@ -380,13 +465,6 @@ function parseCsvContent(text, config) {
     }
 
     return rows;
-}
-
-/**
- * Normalize line endings
- */
-function normalizeNewlines(text) {
-    return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
 /**
@@ -421,6 +499,9 @@ function ensureTextPayload(input) {
 function decodeBase64ToUtf8(base64) {
     try {
         const bytes = decodeBase64ToBytes(base64);
+        if (typeof TextDecoder === 'function') {
+            return new TextDecoder('utf-8').decode(bytes);
+        }
         return bytesToUtf8(bytes);
     } catch (error) {
         throw new Error(`Base64 decoding failed: ${error.message}`);
@@ -428,41 +509,50 @@ function decodeBase64ToUtf8(base64) {
 }
 
 /**
- * Decode Base64 string to byte array
+ * Decode Base64 string to Uint8Array via O(1) lookup table
  */
 function decodeBase64ToBytes(base64) {
-    const clean = String(base64).replace(/[^A-Za-z0-9+/=]/g, '');
+    const clean = String(base64).replace(/\s+/g, '');
+    const len = clean.length;
 
-    if (clean.length % 4 !== 0) {
+    if (len === 0) {
+        return new Uint8Array(0);
+    }
+    if ((len & 3) !== 0) {
         throw new Error('Invalid Base64 string length');
     }
 
-    const bytes = [];
+    let pad = 0;
+    if (clean.charCodeAt(len - 1) === 61) {
+        pad = clean.charCodeAt(len - 2) === 61 ? 2 : 1;
+    }
 
-    for (let i = 0; i < clean.length; i += 4) {
-        const enc1 = BASE64_ALPHABET.indexOf(clean[i]);
-        const enc2 = BASE64_ALPHABET.indexOf(clean[i + 1]);
-        const enc3 = BASE64_ALPHABET.indexOf(clean[i + 2]);
-        const enc4 = BASE64_ALPHABET.indexOf(clean[i + 3]);
+    const outLen = (len >>> 2) * 3 - pad;
+    const out = new Uint8Array(outLen);
+    let outIdx = 0;
 
-        if (enc1 < 0 || enc2 < 0) {
+    for (let i = 0; i < len; i += 4) {
+        const c1 = clean.charCodeAt(i);
+        const c2 = clean.charCodeAt(i + 1);
+        const c3 = clean.charCodeAt(i + 2);
+        const c4 = clean.charCodeAt(i + 3);
+        const enc1 = c1 < 128 ? BASE64_LOOKUP[c1] : -1;
+        const enc2 = c2 < 128 ? BASE64_LOOKUP[c2] : -1;
+        const isLast = i + 4 === len;
+        const enc3 = isLast && pad === 2 && c3 === 61 ? 0 : (c3 < 128 ? BASE64_LOOKUP[c3] : -1);
+        const enc4 = isLast && pad >= 1 && c4 === 61 ? 0 : (c4 < 128 ? BASE64_LOOKUP[c4] : -1);
+
+        if (enc1 < 0 || enc2 < 0 || enc3 < 0 || enc4 < 0) {
             throw new Error('Invalid Base64 character');
         }
 
-        const chr1 = (enc1 << 2) | (enc2 >> 4);
-        const chr2 = ((enc2 & 15) << 4) | (enc3 >> 2);
-        const chr3 = ((enc3 & 3) << 6) | enc4;
-
-        bytes.push(chr1 & 255);
-        if (enc3 !== 64) {
-            bytes.push(chr2 & 255);
-        }
-        if (enc4 !== 64) {
-            bytes.push(chr3 & 255);
-        }
+        const triple = (enc1 << 18) | (enc2 << 12) | (enc3 << 6) | enc4;
+        out[outIdx++] = (triple >>> 16) & 0xff;
+        if (outIdx < outLen) out[outIdx++] = (triple >>> 8) & 0xff;
+        if (outIdx < outLen) out[outIdx++] = triple & 0xff;
     }
 
-    return bytes;
+    return out;
 }
 
 /**

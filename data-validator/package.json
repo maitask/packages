@@ -78,7 +78,8 @@
             "items": {
               "type": "object",
               "additionalProperties": true
-            }
+            },
+            "description": "Array of records (or single object) to validate against schema and rules."
           }
         },
         "required": [
@@ -91,7 +92,8 @@
           "schema": {
             "type": "object",
             "title": "Schema",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Inline JSON Schema definition used to validate each record."
           },
           "required_fields": {
             "type": "array",
@@ -100,14 +102,16 @@
               "type": "string",
               "title": "Required fields",
               "default": "id"
-            }
+            },
+            "description": "List of dot-notation field paths that must be present and non-empty."
           },
           "data_types": {
             "type": "object",
             "title": "Data Types",
             "additionalProperties": {
               "type": "string"
-            }
+            },
+            "description": "Map of field paths to expected JSON types (string, number, integer, boolean, array, object, null)."
           },
           "validation_mode": {
             "type": "string",
@@ -117,26 +121,111 @@
               "loose",
               "report-only"
             ],
-            "default": "strict"
+            "default": "strict",
+            "description": "Error handling behavior: strict (fail on any error), loose (critical errors only), or report-only."
           },
           "stop_on_first_error": {
             "type": "boolean",
             "title": "Stop on first error",
-            "default": false
+            "default": false,
+            "description": "Stop validating remaining array items after the first invalid record."
           },
           "schema_url": {
             "type": "string",
             "title": "Schema URL",
             "format": "uri",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Remote HTTP/HTTPS URL returning a JSON Schema document when inline schema is omitted."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing schema_url fetches to private or loopback hosts."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Validation summary and per-record diagnostics.",
+            "properties": {
+              "summary": {
+                "type": "object",
+                "description": "Aggregate counts, validation rate, and error breakdown.",
+                "additionalProperties": true
+              },
+              "results": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Per-record validation outcomes with errors and warnings."
+              },
+              "schema_used": {
+                "type": "boolean",
+                "description": "Whether a JSON Schema was applied."
+              },
+              "validation_mode": {
+                "type": "string",
+                "description": "Effective validation mode."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

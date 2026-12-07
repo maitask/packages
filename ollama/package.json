@@ -56,7 +56,8 @@
           "model": {
             "type": "string",
             "title": "Model",
-            "default": "llama3.2"
+            "default": "llama3.2",
+            "description": "Local or remote Ollama model tag (for example, llama3.2)."
           },
           "messages": {
             "type": "array",
@@ -80,19 +81,22 @@
                   "title": "Content"
                 }
               }
-            }
+            },
+            "description": "Conversation message list with role and content fields."
           },
           "stream": {
             "type": "boolean",
             "title": "Stream",
-            "default": false
+            "default": false,
+            "description": "Stream NDJSON or OpenAI-compatible SSE chunks and aggregate the final completion."
           },
           "temperature": {
             "type": "number",
             "title": "Temperature",
             "x-advanced": true,
             "minimum": 0,
-            "maximum": 2
+            "maximum": 2,
+            "description": "Sampling temperature between 0 and 2."
           }
         }
       },
@@ -103,22 +107,26 @@
             "type": "string",
             "title": "Base Url",
             "default": "http://localhost:11434",
-            "format": "uri"
+            "format": "uri",
+            "description": "Ollama server base URL (defaults to http://localhost:11434)."
           },
           "openaiCompat": {
             "type": "boolean",
             "title": "Openai Compat",
-            "default": false
+            "default": false,
+            "description": "Use Ollama OpenAI-compatible /v1/chat/completions endpoint instead of native /api/chat."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Allow connecting to private/loopback hosts (enabled automatically for default localhost)."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Allow plain http:// endpoints."
           },
           "timeoutMs": {
             "type": "integer",
@@ -126,7 +134,8 @@
             "minimum": 1000,
             "maximum": 300000,
             "default": 60000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Total request timeout in milliseconds."
           },
           "retries": {
             "type": "integer",
@@ -134,9 +143,96 @@
             "minimum": 0,
             "maximum": 5,
             "default": 2,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum retry attempts on transient 408/429/5xx or network failures."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Normalized Ollama completion response.",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Generated assistant text."
+              },
+              "model": {
+                "type": "string",
+                "description": "Ollama model tag."
+              },
+              "usage": {
+                "type": "object",
+                "description": "Token usage breakdown.",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "provider": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "endpoint": {
+                "type": "string"
+              },
+              "usage": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

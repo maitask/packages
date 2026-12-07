@@ -124,6 +124,15 @@ function buildConfig(input, options, context) {
         throw new Error('Target tableName is required');
     }
 
+    var rawBatchSize = Number(trustedOptions.batchSize ?? defaults.batchSize);
+    var batchSize = Number.isFinite(rawBatchSize) && rawBatchSize > 0
+        ? Math.min(Math.max(Math.trunc(rawBatchSize), 1), 2000)
+        : 500;
+    var rawRetries = Number(trustedOptions.retries ?? defaults.retries);
+    var retries = Number.isFinite(rawRetries) && rawRetries >= 0
+        ? Math.min(Math.trunc(rawRetries), 5)
+        : 2;
+
     return {
         baseUrl: baseUrl,
         token: String(token),
@@ -134,7 +143,9 @@ function buildConfig(input, options, context) {
         dryRun: Boolean(trustedOptions.dryRun ?? defaults.dryRun),
         inferTypes: (trustedOptions.inferTypes ?? defaults.inferTypes) !== false,
         fallbackColumnType: trustedOptions.defaultColumnType || defaults.defaultColumnType || 'SingleLineText',
-        timeoutMs: Math.min(Math.max(Number(trustedOptions.timeoutMs || defaults.timeoutMs || 30000), 1000), 120000)
+        timeoutMs: Math.min(Math.max(Number(trustedOptions.timeoutMs || defaults.timeoutMs || 30000), 1000), 120000),
+        batchSize: batchSize,
+        retries: retries
     };
 }
 
@@ -224,25 +235,21 @@ function parseCsv(content, delimiter, inferTypes) {
     }
 
     columns = rows.shift().map(function (name) {
-        return name.trim();
+        var trimmed = name.trim();
+        if (trimmed === '__proto__' || trimmed === 'constructor' || trimmed === 'prototype') {
+            throw new Error('Unsafe CSV column header: ' + trimmed);
+        }
+        return trimmed;
     });
 
     var objects = [];
     for (var r = 0; r < rows.length; r++) {
         var row = rows[r];
-        var record = {};
+        var record = Object.create(null);
         for (var c = 0; c < columns.length; c++) {
             var columnName = columns[c];
-            if (columnName === '__proto__' || columnName === 'constructor' || columnName === 'prototype') {
-                throw new Error('Unsafe CSV column header: ' + columnName);
-            }
             var cell = row[c] !== undefined ? row[c] : '';
-            Object.defineProperty(record, columnName, {
-                value: inferTypes ? inferValue(cell) : cell,
-                enumerable: true,
-                writable: true,
-                configurable: true
-            });
+            record[columnName] = inferTypes ? inferValue(cell) : cell;
         }
         objects.push(record);
     }
@@ -271,7 +278,7 @@ async function ensureTable(config, columns, headers) {
 
 async function listTables(config, headers) {
     var url = config.baseUrl + '/api/v2/meta/bases/' + encodeURIComponent(config.baseId) + '/tables';
-    var response = await request('GET', url, { headers: headers, timeoutMs: config.timeoutMs });
+    var response = await request('GET', url, { headers: headers, timeoutMs: config.timeoutMs, retries: config.retries });
     validateResponse(response);
     if (response.data && Array.isArray(response.data.list)) {
         return response.data.list;
@@ -290,7 +297,7 @@ async function createTable(config, columnDefinitions, headers) {
         columns: columnDefinitions
     };
 
-    var response = await request('POST', url, { headers: withJson(headers), json: payload, timeoutMs: config.timeoutMs });
+    var response = await request('POST', url, { headers: withJson(headers), json: payload, timeoutMs: config.timeoutMs, retries: 0 });
     validateResponse(response);
 }
 
@@ -304,23 +311,58 @@ async function importRows(config, tableMeta, rows, headers) {
         config.baseUrl + '/api/v1/db/data/bulk/' + encodeURIComponent(config.baseId) + '/' + encodeURIComponent(tableName)
     ];
 
-    var body = { rows: rows };
-    var lastError = null;
+    var batchSize = config.batchSize || 500;
+    var batches = [];
+    for (var start = 0; start < rows.length; start += batchSize) {
+        batches.push(rows.slice(start, start + batchSize));
+    }
 
-    for (var i = 0; i < bulkEndpoints.length; i++) {
-        try {
-            var response = await request('POST', bulkEndpoints[i], { headers: withJson(headers), json: body, timeoutMs: config.timeoutMs });
-            if (response.status && response.status >= 400) {
-                lastError = 'HTTP ' + response.status + ' from NocoDB bulk endpoint';
-                continue;
+    var activeEndpoint = null;
+    var batchResponses = [];
+    var jsonHeaders = withJson(headers);
+
+    for (var b = 0; b < batches.length; b += 1) {
+        var batchBody = { rows: batches[b] };
+        var candidates = activeEndpoint ? [activeEndpoint] : bulkEndpoints;
+        var batchSucceeded = false;
+        var lastError = null;
+
+        for (var i = 0; i < candidates.length; i += 1) {
+            try {
+                var response = await request('POST', candidates[i], {
+                    headers: jsonHeaders,
+                    json: batchBody,
+                    timeoutMs: config.timeoutMs,
+                    retries: config.retries
+                });
+                if (response.status && response.status >= 400) {
+                    lastError = 'HTTP ' + response.status + ' from NocoDB bulk endpoint';
+                    continue;
+                }
+                activeEndpoint = candidates[i];
+                batchResponses.push(response.data || { status: response.status, endpoint: safeEndpointPath(candidates[i]), count: batches[b].length });
+                batchSucceeded = true;
+                break;
+            } catch (err) {
+                lastError = err.message;
             }
-            return response.data || { status: response.status, endpoint: safeEndpointPath(bulkEndpoints[i]) };
-        } catch (err) {
-            lastError = err.message;
+        }
+
+        if (!batchSucceeded) {
+            throw new Error('Failed to import batch ' + (b + 1) + '/' + batches.length + ' into NocoDB: ' + (lastError || 'Unknown error'));
         }
     }
 
-    throw new Error('Failed to import data into NocoDB: ' + (lastError || 'Unknown error'));
+    if (batchResponses.length === 1) {
+        return batchResponses[0];
+    }
+    return {
+        batches: batchResponses.length,
+        batchSize: batchSize,
+        totalRows: rows.length,
+        endpoint: activeEndpoint ? safeEndpointPath(activeEndpoint) : '/nocodb',
+        results: batchResponses
+    };
 }
 
 function buildColumnDefinitions(columns, config) {
@@ -357,60 +399,92 @@ function findTable(tables, tableName) {
     return null;
 }
 
+function isRetryableStatus(status) {
+    return status === 408 || status === 429 || status >= 500;
+}
+
 async function request(method, url, options) {
     var MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
     if (typeof fetch === 'function') {
         var timeoutMs = (options && options.timeoutMs) || 30000;
-        var init = {
-            method: method,
-            headers: mergeObjects({}, (options && options.headers) || {}),
-            redirect: 'manual',
-            timeoutMs: timeoutMs
-        };
-        if (options && options.json !== undefined) {
-            init.headers['Content-Type'] = 'application/json';
-            init.body = JSON.stringify(options.json);
-        } else if (options && options.body !== undefined) {
-            init.body = options.body;
-        }
+        var maxRetries = options && typeof options.retries === 'number' ? options.retries : 0;
         var runtimeFetch = usesMaitaskRuntimeFetch();
-        var controller = runtimeFetch ? null : new AbortController();
-        var timer = runtimeFetch ? null : setTimeout(function () { controller.abort(); }, timeoutMs);
-        if (runtimeFetch) {
-            init.maxResponseBytes = MAX_RESPONSE_BYTES;
-        } else {
-            init.signal = controller.signal;
-        }
-        try {
-            var res = await fetch(url, init);
-            if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
-                if (res && res.body && typeof res.body.cancel === 'function') {
-                    try { await res.body.cancel(); } catch (_err) {}
-                }
-                throw new Error('NocoDB endpoint must not redirect');
-            }
-            var text = await readBoundedText(res, MAX_RESPONSE_BYTES);
-            var data = null;
-            try {
-                data = text ? JSON.parse(text) : null;
-            } catch (_err) {
-                data = text;
-            }
-            return {
-                ok: res.ok,
-                status: res.status,
-                statusText: res.statusText,
-                body: text,
-                data: data
-            };
-        } catch (err) {
-            if (err && err.name === 'AbortError') {
+        var deadlineAt = Date.now() + timeoutMs;
+
+        for (var attempt = 0; attempt <= maxRetries; attempt += 1) {
+            var remainingMs = deadlineAt - Date.now();
+            if (remainingMs <= 0) {
                 throw new Error('NocoDB request timed out after ' + timeoutMs + 'ms');
             }
-            throw err;
-        } finally {
-            if (timer !== null) {
-                clearTimeout(timer);
+            var init = {
+                method: method,
+                headers: mergeObjects({}, (options && options.headers) || {}),
+                redirect: 'manual',
+                timeoutMs: remainingMs
+            };
+            if (options && options.json !== undefined) {
+                init.headers['Content-Type'] = 'application/json';
+                init.body = JSON.stringify(options.json);
+            } else if (options && options.body !== undefined) {
+                init.body = options.body;
+            }
+            var controller = runtimeFetch ? null : new AbortController();
+            var timer = runtimeFetch ? null : setTimeout(function () { controller.abort(); }, remainingMs);
+            if (runtimeFetch) {
+                init.maxResponseBytes = MAX_RESPONSE_BYTES;
+            } else {
+                init.signal = controller.signal;
+            }
+            try {
+                var res = await fetch(url, init);
+                if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+                    if (res && res.body && typeof res.body.cancel === 'function') {
+                        try { await res.body.cancel(); } catch (_err) {}
+                    }
+                    var redirectErr = new Error('NocoDB endpoint must not redirect');
+                    redirectErr.nonRetryable = true;
+                    throw redirectErr;
+                }
+                var text = await readBoundedText(res, MAX_RESPONSE_BYTES);
+                if (!res.ok && isRetryableStatus(res.status) && attempt < maxRetries) {
+                    var waitMs = Math.max(10, Math.round(Math.min(1500, 50 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+                    if (deadlineAt - Date.now() > waitMs) {
+                        await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
+                        continue;
+                    }
+                }
+                var data = null;
+                try {
+                    data = text ? JSON.parse(text) : null;
+                } catch (_err) {
+                    data = text;
+                }
+                return {
+                    ok: res.ok,
+                    status: res.status,
+                    statusText: res.statusText,
+                    body: text,
+                    data: data
+                };
+            } catch (err) {
+                if (err && err.nonRetryable) {
+                    throw err;
+                }
+                if (err && err.name === 'AbortError') {
+                    throw new Error('NocoDB request timed out after ' + timeoutMs + 'ms');
+                }
+                if (attempt < maxRetries) {
+                    var retryDelay = Math.max(10, Math.round(Math.min(1500, 50 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+                    if (deadlineAt - Date.now() > retryDelay) {
+                        await new Promise(function (resolve) { setTimeout(resolve, retryDelay); });
+                        continue;
+                    }
+                }
+                throw err;
+            } finally {
+                if (timer !== null) {
+                    clearTimeout(timer);
+                }
             }
         }
     }

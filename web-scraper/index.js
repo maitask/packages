@@ -1,6 +1,30 @@
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
 const MAX_PATTERN_LENGTH = 512;
 const MAX_PATTERN_MATCHES = 1000;
+const DEFAULT_CONCURRENCY = 5;
+const MAX_READ_RETRIES = 2;
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+    const results = new Array(items.length);
+    const workerCount = Math.min(Math.max(1, concurrency), items.length);
+    let nextIndex = 0;
+
+    async function worker() {
+        while (nextIndex < items.length) {
+            const currentIndex = nextIndex;
+            nextIndex += 1;
+            results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+        }
+    }
+
+    const workers = [];
+    for (let i = 0; i < workerCount; i += 1) {
+        workers.push(worker());
+    }
+    await Promise.all(workers);
+    return results;
+}
 
 async function execute(input, options = {}, context = {}) {
     const startedAt = Date.now();
@@ -12,20 +36,22 @@ async function execute(input, options = {}, context = {}) {
             throw new Error('At least one target url is required');
         }
 
-        const results = [];
+        const rawConcurrency = Number(safeOptions.concurrency);
+        const concurrency = Number.isFinite(rawConcurrency) && rawConcurrency > 0
+            ? Math.min(Math.max(Math.trunc(rawConcurrency), 1), 10)
+            : DEFAULT_CONCURRENCY;
 
-        for (const target of targets) {
+        const results = await mapWithConcurrency(targets, concurrency, async (target) => {
             try {
-                const scraped = await scrapeTarget(target, safeOptions);
-                results.push(scraped);
+                return await scrapeTarget(target, safeOptions);
             } catch (error) {
-                results.push({
+                return {
                     url: typeof target === 'object' && target !== null ? target.url : target,
                     success: false,
                     error: sanitizeErrorMessage(error)
-                });
+                };
             }
-        }
+        });
 
         const success_count = results.filter((item) => item.success).length;
 
@@ -102,8 +128,12 @@ async function scrapeTarget(target, options) {
     const safeUrl = validateTargetUrl(descriptor.url, options);
     const timeoutMs = readTimeoutMs(options.timeoutMs);
     const maxBytes = readMaxBytes(options.maxBytes);
+    const rawRetries = Number(options.retries);
+    const retries = Number.isFinite(rawRetries)
+        ? Math.min(Math.max(Math.trunc(rawRetries), 0), 3)
+        : MAX_READ_RETRIES;
     const headers = normalizeHeaders(options.headers);
-    const response = await fetchHtml(safeUrl, headers, timeoutMs, maxBytes);
+    const response = await fetchHtml(safeUrl, headers, timeoutMs, maxBytes, retries);
     if (!response.ok) {
         return {
             url: safeUrl,
@@ -116,10 +146,11 @@ async function scrapeTarget(target, options) {
     const body = response.body;
     const html = options.preserveWhitespace ? body : body.replace(/\s+/g, ' ').trim();
 
-    // Parse custom selectors (CSS and XPath)
+    // Parse HTML tree ONCE per target when custom CSS/XPath selectors are configured
     var customData = {};
     if (options.selectors || options.xpath) {
-        customData = extractCustomSelectors(html, {
+        const root = parseHtmlTree(html);
+        customData = extractCustomSelectors(root, {
             css: options.selectors || {},
             xpath: options.xpath || {}
         });
@@ -167,9 +198,17 @@ function extractTag(html, tag) {
 }
 
 function extractMeta(html, name) {
-    const regex = new RegExp(`<meta[^>]+(?:name|property)=["']${name}["'][^>]+content=["'](.*?)["'][^>]*>`, 'i');
-    const match = html.match(regex);
-    return match ? decodeEntities(match[1]) : null;
+    const target = String(name || '').toLowerCase();
+    const metaRegex = /<meta\b([^>]*)>/gi;
+    let match;
+    while ((match = metaRegex.exec(html)) !== null) {
+        const attrs = parseAttributes(match[1]);
+        const key = String(attrs.name || attrs.property || '').toLowerCase();
+        if (key === target && Object.prototype.hasOwnProperty.call(attrs, 'content')) {
+            return decodeEntities(String(attrs.content));
+        }
+    }
+    return null;
 }
 
 function extractHeadings(html, levels) {
@@ -247,15 +286,16 @@ function decodeEntities(value) {
         .replace(/&#39;/g, "'");
 }
 
-function extractCustomSelectors(html, config) {
+function extractCustomSelectors(rootOrHtml, config) {
     var result = Object.create(null);
+    var root = typeof rootOrHtml === 'string' ? parseHtmlTree(rootOrHtml) : rootOrHtml;
 
     // Process CSS selectors
     if (config.css && typeof config.css === 'object') {
         for (var key of Object.keys(config.css)) {
             if (!Object.hasOwn(config.css, key) || !isSafeKey(key)) continue;
             try {
-                result[key] = extractByCSS(html, config.css[key]);
+                result[key] = extractByCSS(root, config.css[key]);
             } catch (error) {
                 result[key] = { error: error.message, value: null };
             }
@@ -267,7 +307,7 @@ function extractCustomSelectors(html, config) {
         for (var key of Object.keys(config.xpath)) {
             if (!Object.hasOwn(config.xpath, key) || !isSafeKey(key)) continue;
             try {
-                result[key] = extractByXPath(html, config.xpath[key]);
+                result[key] = extractByXPath(root, config.xpath[key]);
             } catch (error) {
                 result[key] = { error: error.message, value: null };
             }
@@ -277,7 +317,7 @@ function extractCustomSelectors(html, config) {
     return result;
 }
 
-function extractByCSS(html, selectorConfig) {
+function extractByCSS(rootOrHtml, selectorConfig) {
     var descriptor = typeof selectorConfig === 'object' && selectorConfig !== null
         ? selectorConfig
         : { selector: selectorConfig };
@@ -292,9 +332,11 @@ function extractByCSS(html, selectorConfig) {
         return null;
     }
 
+    var root = typeof rootOrHtml === 'string' ? parseHtmlTree(rootOrHtml) : rootOrHtml;
+
     splitSelectorList(selector).forEach(function(selectorPart) {
         var tokens = splitDescendantSelector(selectorPart);
-        var elements = selectElements(html, tokens);
+        var elements = selectElements(root, tokens);
         elements.forEach(function(element) {
             if (attr) {
                 if (Object.prototype.hasOwnProperty.call(element.attrs, attr)) {
@@ -310,7 +352,7 @@ function extractByCSS(html, selectorConfig) {
     return results.length > 0 ? results : null;
 }
 
-function extractByXPath(html, xpath) {
+function extractByXPath(rootOrHtml, xpath) {
     if (typeof xpath !== 'string' || !xpath.trim()) {
         return null;
     }
@@ -320,7 +362,8 @@ function extractByXPath(html, xpath) {
         return null;
     }
 
-    var elements = selectXPathElements(html, parsed.segments);
+    var root = typeof rootOrHtml === 'string' ? parseHtmlTree(rootOrHtml) : rootOrHtml;
+    var elements = selectXPathElements(root, parsed.segments);
     var results = elements.map(function(element) {
         if (parsed.output === 'text') {
             return decodeEntities(getElementText(element));
@@ -454,8 +497,8 @@ function splitDescendantSelector(selector) {
     return steps;
 }
 
-function selectElements(html, steps) {
-    var root = parseHtmlTree(html);
+function selectElements(rootOrHtml, steps) {
+    var root = typeof rootOrHtml === 'string' ? parseHtmlTree(rootOrHtml) : rootOrHtml;
     var contexts = [root];
 
     steps.forEach(function(step) {
@@ -833,8 +876,9 @@ function parseXPathSegment(segment) {
     return { tag: tagMatch[1].toLowerCase(), predicates: predicates, axis: 'descendant' };
 }
 
-function selectXPathElements(html, segments) {
-    var contexts = [parseHtmlTree(html)];
+function selectXPathElements(rootOrHtml, segments) {
+    var root = typeof rootOrHtml === 'string' ? parseHtmlTree(rootOrHtml) : rootOrHtml;
+    var contexts = [root];
     segments.forEach(function(segment) {
         var next = [];
         contexts.forEach(function(context) {
@@ -1130,65 +1174,97 @@ async function readBoundedText(response, maxBytes) {
     return text || '';
 }
 
-async function fetchHtml(url, headers, timeoutMs, maxBytes) {
+async function sleepWithJitter(attempt, deadlineAt) {
+    const baseMs = Math.min(2000, 100 * Math.pow(2, attempt));
+    const jittered = Math.max(10, Math.round(baseMs * (0.75 + Math.random() * 0.5)));
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= jittered) {
+        return false;
+    }
+    await new Promise(resolve => setTimeout(resolve, jittered));
+    return true;
+}
+
+async function fetchHtml(url, headers, timeoutMs, maxBytes, maxRetries = MAX_READ_RETRIES) {
     const requestHeaders = {
         'User-Agent': 'Mozilla/5.0 (compatible; MaitaskWebScraper/1.0)',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         ...headers
     };
     const runtimeFetch = usesMaitaskRuntimeFetch();
-    const controller = runtimeFetch ? null : new AbortController();
-    const timer = runtimeFetch ? null : setTimeout(() => controller.abort(), timeoutMs);
+    const deadlineAt = Date.now() + timeoutMs;
 
-    try {
-        const fetchInit = {
-            method: 'GET',
-            headers: requestHeaders,
-            redirect: 'manual',
-            timeoutMs
-        };
-        if (runtimeFetch) {
-            fetchInit.maxResponseBytes = maxBytes;
-        } else {
-            fetchInit.signal = controller.signal;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+            throw new Error(`Request timed out after ${timeoutMs}ms`);
         }
-        const response = await fetch(url, fetchInit);
-        if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-            if (response?.body && typeof response.body.cancel === 'function') {
-                try { await response.body.cancel(); } catch {}
+        const controller = runtimeFetch ? null : new AbortController();
+        const timer = runtimeFetch ? null : setTimeout(() => controller.abort(), remainingMs);
+
+        try {
+            const fetchInit = {
+                method: 'GET',
+                headers: requestHeaders,
+                redirect: 'manual',
+                timeoutMs: remainingMs
+            };
+            if (runtimeFetch) {
+                fetchInit.maxResponseBytes = maxBytes;
+            } else {
+                fetchInit.signal = controller.signal;
             }
-            throw new Error('HTTP redirects are not allowed');
-        }
-        if (!response.ok) {
-            if (response?.body && typeof response.body.cancel === 'function') {
-                try { await response.body.cancel(); } catch {}
+            const response = await fetch(url, fetchInit);
+            if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+                if (response?.body && typeof response.body.cancel === 'function') {
+                    try { await response.body.cancel(); } catch {}
+                }
+                const err = new Error('HTTP redirects are not allowed');
+                err.nonRetryable = true;
+                throw err;
             }
+            if (!response.ok) {
+                if (response?.body && typeof response.body.cancel === 'function') {
+                    try { await response.body.cancel(); } catch {}
+                }
+                if (attempt < maxRetries && RETRYABLE_STATUSES.has(response.status)) {
+                    const slept = await sleepWithJitter(attempt, deadlineAt);
+                    if (slept) continue;
+                }
+                return {
+                    status: response.status,
+                    statusText: response.statusText,
+                    ok: false,
+                    body: ''
+                };
+            }
+
+            const body = await readBoundedText(response, maxBytes);
+
             return {
                 status: response.status,
                 statusText: response.statusText,
-                ok: false,
-                body: ''
+                ok: response.ok,
+                body
             };
-        }
-
-        const body = await readBoundedText(response, maxBytes);
-
-        return {
-            status: response.status,
-            statusText: response.statusText,
-            ok: response.ok,
-            body
-        };
-    } catch (error) {
-        if (error && error.name === 'AbortError') {
-            throw new Error(`Request timed out after ${timeoutMs}ms`);
-        }
-        throw error;
-    } finally {
-        if (timer !== null) {
-            clearTimeout(timer);
+        } catch (error) {
+            if (error && error.nonRetryable) {
+                throw error;
+            }
+            if (error && error.name === 'AbortError') {
+                throw new Error(`Request timed out after ${timeoutMs}ms`);
+            }
+            if (attempt < maxRetries && (await sleepWithJitter(attempt, deadlineAt))) {
+                continue;
+            }
+            throw error;
+        } finally {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
         }
     }
+    throw new Error('Request failed');
 }
 
 function ensureFetch(packageName) {

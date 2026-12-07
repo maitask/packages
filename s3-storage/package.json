@@ -60,23 +60,38 @@
               "upload",
               "download",
               "delete"
-            ]
+            ],
+            "description": "S3 object storage action: list, upload, download, or delete."
           },
           "presignedUrl": {
             "type": "string",
             "title": "Presigned Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "Pre-signed HTTPS S3 URL authorized for the requested operation."
           },
           "body": {
             "type": "string",
-            "title": "Body"
+            "title": "Body",
+            "description": "Object content string to upload when operation is \"upload\"."
           },
           "timeoutMs": {
             "type": "integer",
             "title": "Timeout Ms",
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "Optional legacy hint; use options.timeoutMs for transport timeout configuration."
+          },
+          "responseType": {
+            "type": "string",
+            "title": "Response Type",
+            "description": "Download response encoding (\"text\" or \"base64\"); options.responseType takes precedence.",
+            "enum": [
+              "text",
+              "base64"
+            ],
+            "default": "text",
+            "x-advanced": true
           }
         },
         "required": [
@@ -93,21 +108,146 @@
             "default": 30000,
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "HTTP request timeout in milliseconds."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// presigned URLs."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing presigned URLs targeting private or loopback hosts."
+          },
+          "responseType": {
+            "type": "string",
+            "title": "Response Type",
+            "description": "Download body encoding: \"text\" for UTF-8 strings or \"base64\" for binary objects.",
+            "enum": [
+              "text",
+              "base64"
+            ],
+            "default": "text"
+          },
+          "retries": {
+            "type": "integer",
+            "title": "Retries",
+            "description": "Maximum retry attempts for idempotent list/download GET requests on transient 408/429/5xx errors.",
+            "minimum": 0,
+            "maximum": 3,
+            "default": 2,
             "x-advanced": true
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "S3 presigned URL operation result (object listing, upload/delete status, or downloaded content).",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "description": "Execution mode (\"presigned-url\")."
+              },
+              "status": {
+                "type": "integer",
+                "description": "HTTP status code returned by S3."
+              },
+              "encoding": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "base64"
+                ],
+                "description": "Downloaded body encoding."
+              },
+              "content": {
+                "type": "string",
+                "description": "Downloaded object text or Base64 string."
+              },
+              "bodyBase64": {
+                "type": "string",
+                "description": "Base64-encoded object bytes when responseType is \"base64\"."
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Listed bucket objects (list operation)."
+              },
+              "uploaded": {
+                "type": "boolean",
+                "description": "True when upload succeeded."
+              },
+              "deleted": {
+                "type": "boolean",
+                "description": "True when delete succeeded."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "operation": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

@@ -10,13 +10,24 @@ const PACKAGE_NAME = '@maitask/s3-storage';
 const PACKAGE_VERSION = '0.1.1';
 const OPERATIONS = new Set(['list', 'upload', 'download', 'delete']);
 const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_READ_RETRIES = 2;
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+const RE_S3_CONTENTS = /<Contents>[\s\S]*?<\/Contents>/g;
+const RE_S3_KEY = /<Key>([\s\S]*?)<\/Key>/;
+const RE_S3_SIZE = /<Size>([\s\S]*?)<\/Size>/;
+const RE_S3_LAST_MODIFIED = /<LastModified>([\s\S]*?)<\/LastModified>/;
+const RE_S3_ETAG = /<ETag>([\s\S]*?)<\/ETag>/;
+const RE_S3_PREFIX = /<Prefix>([\s\S]*?)<\/Prefix>/;
+const RE_S3_IS_TRUNCATED = /<IsTruncated>([\s\S]*?)<\/IsTruncated>/;
+const RE_S3_NEXT_TOKEN = /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/;
 
 async function execute(input, options = {}, context = {}) {
   try {
     const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
     const payload = asObject(input);
     const operation = normalizeOperation(payload.operation);
-    const timeoutMs = readTimeout(payload.timeoutMs ?? safeOptions.timeoutMs);
+    const timeoutMs = readTimeout(safeOptions.timeoutMs);
 
     const result = await runWithPresignedUrl(operation, payload, safeOptions, timeoutMs);
 
@@ -144,12 +155,17 @@ function parseIpv6Hextets(address) {
 
 async function runWithPresignedUrl(operation, payload, options, timeoutMs) {
   const url = validatePresignedUrl(payload.presignedUrl, options);
+  const rawRetries = Number(options.retries);
+  const retries = Number.isFinite(rawRetries) && rawRetries >= 0
+    ? Math.min(Math.trunc(rawRetries), 5)
+    : MAX_READ_RETRIES;
 
   if (operation === 'list') {
     const response = await fetchWithTimeout(url, {
       method: 'GET',
       headers: asHeaders(payload.headers),
-      timeoutMs
+      timeoutMs,
+      retries
     });
     await ensureOk(response);
     const xml = await readBoundedText(response, MAX_DOWNLOAD_BYTES);
@@ -169,7 +185,8 @@ async function runWithPresignedUrl(operation, payload, options, timeoutMs) {
       method: 'PUT',
       headers: asHeaders(payload.headers),
       body: serializeBody(payload.body),
-      timeoutMs
+      timeoutMs,
+      retries: 0
     });
 
     await ensureOk(response);
@@ -182,18 +199,36 @@ async function runWithPresignedUrl(operation, payload, options, timeoutMs) {
   }
 
   if (operation === 'download') {
+    const responseType = normalizeResponseType(options.responseType ?? payload.responseType);
     const response = await fetchWithTimeout(url, {
       method: 'GET',
       headers: asHeaders(payload.headers),
-      timeoutMs
+      timeoutMs,
+      retries
     });
     await ensureOk(response);
+
+    if (responseType === 'base64') {
+      const bytes = await readBoundedBytes(response, MAX_DOWNLOAD_BYTES);
+      const bodyBase64 = bytesToBase64(bytes);
+      return {
+        mode: 'presigned-url',
+        encoding: 'base64',
+        content: bodyBase64,
+        bodyBase64,
+        size: bytes.byteLength,
+        contentType: response.headers?.get?.('content-type') || null,
+        status: response.status
+      };
+    }
 
     const content = await readBoundedText(response, MAX_DOWNLOAD_BYTES);
     return {
       mode: 'presigned-url',
+      encoding: 'text',
       content,
       size: content.length,
+      contentType: response.headers?.get?.('content-type') || null,
       status: response.status
     };
   }
@@ -201,7 +236,8 @@ async function runWithPresignedUrl(operation, payload, options, timeoutMs) {
   const response = await fetchWithTimeout(url, {
     method: 'DELETE',
     headers: asHeaders(payload.headers),
-    timeoutMs
+    timeoutMs,
+    retries: 0
   });
   await ensureOk(response);
 
@@ -212,15 +248,41 @@ async function runWithPresignedUrl(operation, payload, options, timeoutMs) {
   };
 }
 
+function normalizeResponseType(value) {
+  if (value === undefined || value === null || value === '') return 'text';
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'text' || normalized === 'base64') {
+    return normalized;
+  }
+  throw new Error(`Unsupported responseType '${value}'. Use 'text' or 'base64'.`);
+}
+
+function decodeXmlEntities(text) {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function matchXmlTag(xml, regex) {
+  const match = regex.exec(xml);
+  return match ? decodeXmlEntities(match[1]) : null;
+}
+
 function parseS3ListXml(xml) {
+  const source = String(xml || '');
   const contents = [];
-  const contentBlocks = String(xml || '').match(/<Contents>[\s\S]*?<\/Contents>/g) || [];
-  for (const block of contentBlocks) {
-    const key = extractXmlTag(block, 'Key');
-    const size = Number(extractXmlTag(block, 'Size') || 0);
-    const lastModified = extractXmlTag(block, 'LastModified');
-    const etag = extractXmlTag(block, 'ETag');
+  RE_S3_CONTENTS.lastIndex = 0;
+  let blockMatch;
+  while ((blockMatch = RE_S3_CONTENTS.exec(source)) !== null) {
+    const block = blockMatch[0];
+    const key = matchXmlTag(block, RE_S3_KEY);
     if (key !== null) {
+      const size = Number(matchXmlTag(block, RE_S3_SIZE) || 0);
+      const lastModified = matchXmlTag(block, RE_S3_LAST_MODIFIED);
+      const etag = matchXmlTag(block, RE_S3_ETAG);
       contents.push({
         key,
         size: Number.isFinite(size) ? size : 0,
@@ -229,9 +291,9 @@ function parseS3ListXml(xml) {
       });
     }
   }
-  const prefix = extractXmlTag(xml, 'Prefix') || '';
-  const isTruncated = extractXmlTag(xml, 'IsTruncated') === 'true';
-  const nextContinuationToken = extractXmlTag(xml, 'NextContinuationToken') || null;
+  const prefix = matchXmlTag(source, RE_S3_PREFIX) || '';
+  const isTruncated = matchXmlTag(source, RE_S3_IS_TRUNCATED) === 'true';
+  const nextContinuationToken = matchXmlTag(source, RE_S3_NEXT_TOKEN) || null;
   return {
     prefix,
     keyCount: contents.length,
@@ -239,17 +301,6 @@ function parseS3ListXml(xml) {
     nextContinuationToken,
     objects: contents
   };
-}
-
-function extractXmlTag(xml, tag) {
-  const match = String(xml || '').match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`));
-  if (!match) return null;
-  return match[1]
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
 }
 
 function usesMaitaskRuntimeFetch() {
@@ -262,42 +313,136 @@ function usesMaitaskRuntimeFetch() {
   );
 }
 
-async function fetchWithTimeout(url, { method, headers, body, timeoutMs }) {
+async function fetchWithTimeout(url, { method, headers, body, timeoutMs, retries = 0 }) {
   const runtimeFetch = usesMaitaskRuntimeFetch();
-  const controller = runtimeFetch ? null : new AbortController();
-  const timer = runtimeFetch ? null : setTimeout(() => controller.abort(), timeoutMs);
+  const maxRetries = method === 'GET' ? retries : 0;
+  const deadlineAt = Date.now() + timeoutMs;
 
-  try {
-    const fetchInit = {
-      method,
-      headers,
-      body,
-      redirect: 'manual',
-      timeoutMs
-    };
-    if (runtimeFetch) {
-      fetchInit.maxResponseBytes = MAX_DOWNLOAD_BYTES;
-    } else {
-      fetchInit.signal = controller.signal;
-    }
-    const response = await fetch(url, fetchInit);
-    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      if (response?.body && typeof response.body.cancel === 'function') {
-        try { await response.body.cancel(); } catch {}
-      }
-      throw new Error('Presigned URL redirects are not permitted');
-    }
-    return response;
-  } catch (error) {
-    if (error.name === 'AbortError') {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
       throw new Error(`Request timed out after ${timeoutMs}ms`);
     }
-    throw error;
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
+    const controller = runtimeFetch ? null : new AbortController();
+    const timer = runtimeFetch ? null : setTimeout(() => controller.abort(), remainingMs);
+
+    try {
+      const fetchInit = {
+        method,
+        headers,
+        body,
+        redirect: 'manual',
+        timeoutMs: remainingMs
+      };
+      if (runtimeFetch) {
+        fetchInit.maxResponseBytes = MAX_DOWNLOAD_BYTES;
+      } else {
+        fetchInit.signal = controller.signal;
+      }
+      const response = await fetch(url, fetchInit);
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        if (response?.body && typeof response.body.cancel === 'function') {
+          try { await response.body.cancel(); } catch {}
+        }
+        const redirectErr = new Error('Presigned URL redirects are not permitted');
+        redirectErr.nonRetryable = true;
+        throw redirectErr;
+      }
+      if (!response.ok && attempt < maxRetries && RETRYABLE_STATUSES.has(response.status)) {
+        if (response?.body && typeof response.body.cancel === 'function') {
+          try { await response.body.cancel(); } catch {}
+        }
+        const waitMs = Math.max(10, Math.round(Math.min(1500, 75 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+        if (deadlineAt - Date.now() > waitMs) {
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          continue;
+        }
+      }
+      return response;
+    } catch (error) {
+      if (error?.nonRetryable) {
+        throw error;
+      }
+      if (error?.name === 'AbortError') {
+        throw new Error(`Request timed out after ${timeoutMs}ms`);
+      }
+      if (attempt < maxRetries) {
+        const waitMs = Math.max(10, Math.round(Math.min(1500, 75 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+        if (deadlineAt - Date.now() > waitMs) {
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          continue;
+        }
+      }
+      throw error;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
     }
   }
+  throw new Error('S3 request failed');
+}
+
+async function readBoundedBytes(response, maxBytes) {
+  const contentLength = Number(response.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    if (response?.body && typeof response.body.cancel === 'function') {
+      try { await response.body.cancel(); } catch {}
+    }
+    throw new Error(`Response exceeds ${maxBytes} byte limit`);
+  }
+  if (response?.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        if (totalBytes + chunk.byteLength > maxBytes) {
+          throw new Error(`Response exceeds ${maxBytes} byte limit`);
+        }
+        chunks.push(chunk);
+        totalBytes += chunk.byteLength;
+      }
+    } finally {
+      try { await reader.cancel(); } catch {}
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+  if (typeof response.arrayBuffer === 'function') {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`Response exceeds ${maxBytes} byte limit`);
+    }
+    return bytes;
+  }
+  const text = await response.text();
+  const encoded = new TextEncoder().encode(text || '');
+  if (encoded.byteLength > maxBytes) {
+    throw new Error(`Response exceeds ${maxBytes} byte limit`);
+  }
+  return encoded;
+}
+
+function bytesToBase64(bytes) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
 }
 
 async function readBoundedText(response, maxBytes) {

@@ -1238,7 +1238,7 @@ test('package schemas, TypeScript headers, and docs stay aligned without legacy 
   for (const d of dirs) {
     const manifest = JSON.parse(fs.readFileSync(path.join(pkgRoot, d, 'package.json'), 'utf8'));
     assert.ok(manifest.maitask?.schemas?.input, `${d} must define maitask.schemas.input`);
-    if (['cf-proxy', 'image-metadata', 'text-parser'].includes(d)) {
+    if (['image-metadata', 'text-parser'].includes(d)) {
       assert.equal(manifest.maitask.schemas.options, undefined, `${d} omits schemas.options`);
     } else {
       assert.ok(manifest.maitask.schemas.options, `${d} must define maitask.schemas.options`);
@@ -1264,4 +1264,424 @@ test('package schemas, TypeScript headers, and docs stay aligned without legacy 
 
   const imgGenPkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'image-generator/package.json'), 'utf8'));
   assert.equal(imgGenPkg.maitask.schemas.input.properties.apiKey, undefined);
+
+  const imgGenExample = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'image-generator/example.json'), 'utf8'));
+  assert.equal(imgGenExample.input?.apiKey, undefined);
+
+  for (const d of dirs) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(pkgRoot, d, 'package.json'), 'utf8'));
+    const schemas = manifest.maitask.schemas;
+    assert.ok(schemas.output, `${d} must define maitask.schemas.output`);
+    for (const [k, prop] of Object.entries(schemas.input?.properties || {})) {
+      assert.equal(typeof prop.description, 'string', `${d} input.${k} must have description`);
+      assert.ok(prop.description.trim().length > 0, `${d} input.${k} description must be non-empty`);
+    }
+    for (const [k, prop] of Object.entries(schemas.options?.properties || {})) {
+      assert.equal(typeof prop.description, 'string', `${d} options.${k} must have description`);
+      assert.ok(prop.description.trim().length > 0, `${d} options.${k} description must be non-empty`);
+    }
+  }
+});
+
+test('markdown-renderer eliminates O(2^N) ReDoS and preserves empty table cells', () => {
+  const adversarial = `[x](${'a'.repeat(5000)}`;
+  const start = performance.now();
+  const htmlRes = executeMarkdown({ text: adversarial }, { format: 'html' });
+  const plainRes = executeMarkdown({ text: adversarial }, { format: 'plain' });
+  const elapsedMs = performance.now() - start;
+  assert.equal(htmlRes.success, true);
+  assert.equal(plainRes.success, true);
+  assert.ok(elapsedMs < 50, `Expected linear-time parsing (<50ms), got ${elapsedMs.toFixed(2)}ms`);
+
+  const balanced = executeMarkdown(
+    { text: 'See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)) and ![Img](https://example.com/a_(1).png)' },
+    { format: 'html' }
+  );
+  assert.equal(balanced.success, true);
+  assert.match(balanced.data.content, /href="https:\/\/en\.wikipedia\.org\/wiki\/Foo_\(bar\)"/);
+  assert.match(balanced.data.content, /src="https:\/\/example\.com\/a_\(1\)\.png"/);
+
+  const table = executeMarkdown(
+    { text: '| A | B | C |\n|---|---|---|\n| 1 | | 3 |' },
+    { format: 'html' }
+  );
+  assert.equal(table.success, true);
+  assert.match(table.data.content, /<td>1<\/td><td><\/td><td>3<\/td>/);
+});
+
+test('cron-parser field-jump resolves yearly, Feb 29 leap year, and 6-field weekly crons fast', () => {
+  const start = performance.now();
+  const yearly = executeCron('0 0 1 1 *', {
+    operation: 'next',
+    count: 2,
+    from: '2026-01-02T00:00:00.000Z'
+  });
+  assert.equal(yearly.success, true);
+  assert.deepEqual(yearly.data.result, [
+    '2027-01-01T00:00:00.000Z',
+    '2028-01-01T00:00:00.000Z'
+  ]);
+
+  const leapDay = executeCron('0 0 29 2 *', {
+    operation: 'next',
+    count: 2,
+    from: '2026-01-01T00:00:00.000Z'
+  });
+  assert.equal(leapDay.success, true);
+  assert.deepEqual(leapDay.data.result, [
+    '2028-02-29T00:00:00.000Z',
+    '2032-02-29T00:00:00.000Z'
+  ]);
+
+  const weekly6 = executeCron('30 15 9 * * 1', {
+    operation: 'next',
+    count: 2,
+    from: '2026-01-01T00:00:00.000Z'
+  });
+  assert.equal(weekly6.success, true);
+  assert.deepEqual(weekly6.data.result, [
+    '2026-01-05T09:15:30.000Z',
+    '2026-01-12T09:15:30.000Z'
+  ]);
+  assert.ok(performance.now() - start < 50);
+});
+
+test('openai and deepseek send stream_options.include_usage, adapt reasoning models, and bound SSE reads', async t => {
+  const originalFetch = global.fetch;
+  const captured = [];
+  t.after(() => {
+    global.fetch = originalFetch;
+  });
+
+  const makeSseStream = (chunks) => {
+    const encoder = new TextEncoder();
+    let idx = 0;
+    return {
+      getReader() {
+        return {
+          async read() {
+            if (idx >= chunks.length) return { done: true, value: undefined };
+            return { done: false, value: encoder.encode(chunks[idx++]) };
+          },
+          async cancel() {}
+        };
+      }
+    };
+  };
+
+  global.fetch = async (url, init) => {
+    captured.push({ url, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      body: makeSseStream([
+        'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n',
+        'data: [DONE]\n\n'
+      ])
+    };
+  };
+
+  const openaiStream = await executeOpenAI(
+    { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], maxTokens: 256, stream: true },
+    { apiKey: 'sk-test' }
+  );
+  assert.equal(openaiStream.success, true);
+  assert.deepEqual(captured[0].body.stream_options, { include_usage: true });
+  assert.equal(captured[0].body.max_completion_tokens, 256);
+  assert.equal(captured[0].body.max_tokens, undefined);
+  assert.equal(captured[0].body.temperature, undefined);
+  assert.equal(openaiStream.metadata.usage.total_tokens, 15);
+
+  const deepseekStream = await executeDeepSeek(
+    { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }], stream: true },
+    { apiKey: 'ds-test' }
+  );
+  assert.equal(deepseekStream.success, true);
+  assert.deepEqual(captured[1].body.stream_options, { include_usage: true });
+  assert.equal(deepseekStream.metadata.usage.total_tokens, 15);
+
+  // Oversized SSE stream must abort inside reader.read()
+  const bigChunk = 'a'.repeat(2 * 1024 * 1024);
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'text/event-stream' }),
+    body: makeSseStream([bigChunk, bigChunk, bigChunk, bigChunk, bigChunk, bigChunk])
+  });
+  const capped = await executeOpenAI(
+    { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], stream: true },
+    { apiKey: 'sk-test', retries: 0 }
+  );
+  assert.equal(capped.success, false);
+  assert.match(capped.error.message, /size limit|exceeds/i);
+});
+
+test('excel-exporter and csv-parser preserve runtime output contracts and handle large CSVs', () => {
+  const exported = executeExcel(
+    [{ name: 'Alice', score: 95 }],
+    { filename: 'scores.csv', sheet_name: 'Q1' }
+  );
+  assert.equal(exported.success, true);
+  assert.equal(typeof exported.data.csv, 'string');
+  assert.equal(exported.data.items[0].data.csv, exported.data.csv);
+  assert.equal(exported.data.summary.csv, exported.data.csv);
+  assert.equal(exported.data.items[0].data.format, 'csv');
+
+  const csvDup = executeCsv({ text: 'a,a,b\n1,2,3\n4,5,6' });
+  assert.equal(csvDup.success, true);
+  assert.deepEqual(csvDup.headers, ['a', 'a_2', 'b']);
+  assert.deepEqual(csvDup.statistics.headers, ['a', 'a_2', 'b']);
+  assert.equal(csvDup.statistics.format, 'csv');
+  assert.deepEqual(csvDup.metadata.headers, ['a', 'a_2', 'b']);
+  assert.equal(csvDup.metadata.format, 'csv');
+
+  // Verify no Math.max(...spread) call-stack overflow on >120k rows
+  const hugeCsv = 'x\n' + '1\n'.repeat(125000);
+  const hugeRes = executeCsv({ text: hugeCsv });
+  assert.equal(hugeRes.success, true);
+  assert.equal(hugeRes.rows.length, 125000);
+});
+
+test('web-scraper, hackernews-crawler, nocodb-importer, web-search, and s3-storage hardening holds', async t => {
+  const originalFetch = global.fetch;
+  t.after(() => {
+    global.fetch = originalFetch;
+  });
+
+  // 1. web-scraper: reversed meta attribute order + concurrent scraping
+  let activeScraperFetches = 0;
+  let peakScraperFetches = 0;
+  global.fetch = async (url) => {
+    activeScraperFetches++;
+    peakScraperFetches = Math.max(peakScraperFetches, activeScraperFetches);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    activeScraperFetches--;
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () =>
+        `<html><head><title>Page ${url}</title><meta content="Reversed Desc" name="description"></head><body><h1>Head</h1></body></html>`
+    };
+  };
+  const scraped = await executeWebScraper(
+    ['https://example.com/1', 'https://example.com/2', 'https://example.com/3'],
+    { concurrency: 3, retries: 0 }
+  );
+  assert.equal(scraped.success, true);
+  assert.equal(scraped.data.items.length, 3);
+  assert.equal(scraped.data.items[0].data.meta.description, 'Reversed Desc');
+  assert.ok(peakScraperFetches >= 2, `Expected concurrent scraping, peak was ${peakScraperFetches}`);
+
+  // 2. hackernews-crawler: maxItemsFetched caps comment-tree blowup
+  let hnRequests = 0;
+  global.fetch = async (url) => {
+    hnRequests++;
+    if (url.endsWith('/topstories.json')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify([1, 2, 3]) };
+    }
+    const id = Number(url.match(/\/item\/(\d+)\.json$/)?.[1] || 0);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        id,
+        title: `Story ${id}`,
+        text: `Comment ${id}`,
+        by: 'tester',
+        score: 10,
+        kids: [id * 10 + 1, id * 10 + 2, id * 10 + 3, id * 10 + 4]
+      })
+    };
+  };
+  const hnRes = await executeHackerNews(
+    { storyType: 'top', limit: 3, includeComments: true, commentLimit: 4, commentDepth: 4 },
+    { maxItemsFetched: 6, retries: 0 }
+  );
+  assert.equal(hnRes.success, true);
+  // 1 topstories call + at most 6 item calls
+  assert.ok(hnRequests <= 7, `Expected maxItemsFetched=6 to cap item fetches, saw ${hnRequests} total calls`);
+
+  // 3. nocodb-importer: chunking by batchSize + retry on transient 503
+  const nocoCalls = [];
+  let failOnce = true;
+  global.fetch = async (url, init) => {
+    if ((init?.method || 'GET') === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ list: [{ id: 't1', table_name: 'tbl1' }] })
+      };
+    }
+    const payload = JSON.parse(init.body);
+    nocoCalls.push(payload.rows.length);
+    if (failOnce) {
+      failOnce = false;
+      return { ok: false, status: 503, text: async () => 'temporary overload' };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ inserted: payload.rows.length })
+    };
+  };
+  const nocoRes = await executeNocoDb(
+    { content: 'a,b\n1,2\n3,4\n5,6\n7,8\n9,10' },
+    {
+      baseUrl: 'https://noco.example.com',
+      token: 'tok-test',
+      baseId: 'b1',
+      tableName: 'tbl1',
+      batchSize: 2,
+      retries: 2
+    }
+  );
+  assert.equal(nocoRes.success, true);
+  assert.equal(nocoRes.data.importedRows, 5);
+  assert.equal(nocoRes.data.response.batches, 3);
+  assert.deepEqual(nocoCalls, [2, 2, 2, 1]);
+
+  // 4. web-search: Bing </li> offset + <cite> URL parsing
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () =>
+      '<ul>' +
+      '<li class="b_algo"><h2><a href="https://example.com/one">Result One</a></h2><p>Snippet one</p></li>' +
+      '<li class="b_algo"><h2><a href="https://example.com/two">Result Two</a></h2><cite>https://example.com/two</cite><p>Snippet two</p></li>' +
+      '</ul>'
+  });
+  const bingRes = await executeWebSearch({ query: 'test', engine: 'bing', limit: 5 }, { retries: 0 });
+  assert.equal(bingRes.success, true);
+  assert.equal(bingRes.data.results.length, 2);
+  assert.equal(bingRes.data.results[0].url, 'https://example.com/one');
+  assert.equal(bingRes.data.results[1].url, 'https://example.com/two');
+
+  // 5. s3-storage: binary base64 download preserves exact bytes
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x10, 0x20]);
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'image/png' }),
+    arrayBuffer: async () => pngBytes.buffer.slice(0)
+  });
+  const s3Bin = await executeS3(
+    { operation: 'download', presignedUrl: 'https://bucket.s3.amazonaws.com/logo.png?X-Amz-Signature=abc' },
+    { responseType: 'base64', retries: 0 }
+  );
+  assert.equal(s3Bin.success, true);
+  assert.equal(s3Bin.data.encoding, 'base64');
+  assert.equal(s3Bin.data.size, pngBytes.byteLength);
+  assert.deepEqual(Buffer.from(s3Bin.data.bodyBase64, 'base64'), Buffer.from(pngBytes));
+});
+
+test('data-validator, diff-generator, yaml, file-transformer, xml, and json-transformer fixes hold', async () => {
+  // 1. data-validator: malformed $ref without #/ and dependency cycle detection
+  const badRef = await executeValidator([{ a: 1 }], {
+    schema: { $defs: { x: { type: 'object' } }, $ref: '#defs/x' }
+  });
+  assert.equal(badRef.success, false);
+
+  const depCycle = await executeValidator([{ a: 1 }], {
+    schema: {
+      $defs: {
+        self: {
+          type: 'object',
+          dependencies: { a: { $ref: '#/$defs/self' } }
+        }
+      },
+      $ref: '#/$defs/self'
+    }
+  });
+  assert.equal(depCycle.success, false);
+  assert.match(depCycle.data.results[0].errors[0].message, /Circular JSON Schema \$ref/);
+
+  // 2. diff-generator: multiset array duplicates, sparse 2000-line Myers diff, cycle guard
+  const arrDiff = executeDiff({ old: ['a', 'a', 'b'], new: ['a', 'c', 'c'] });
+  assert.equal(arrDiff.success, true);
+  assert.deepEqual(arrDiff.unchanged, ['a']);
+  assert.deepEqual(arrDiff.removed, ['a', 'b']);
+  assert.deepEqual(arrDiff.added, ['c', 'c']);
+
+  const linesOld = Array.from({ length: 2000 }, (_, i) => `line-${i}`);
+  const linesNew = [...linesOld];
+  linesNew[0] = 'line-0-edited';
+  linesNew[1999] = 'line-1999-edited';
+  const sparseText = executeDiff({ old: linesOld.join('\n'), new: linesNew.join('\n') });
+  assert.equal(sparseText.success, true);
+  assert.equal(sparseText.summary.added, 2);
+  assert.equal(sparseText.summary.removed, 2);
+  assert.equal(sparseText.summary.unchanged, 1998);
+
+  const cycA = { a: 1 };
+  cycA.self = cycA;
+  const cycB = { a: 1 };
+  cycB.self = cycB;
+  const cycDiff = executeDiff({ old: cycA, new: cycB }, { mode: 'json' });
+  assert.equal(cycDiff.success, false);
+
+  // 3. yaml-converter: sequence of objects, CRLF, inline comments, key quoting, depth cap
+  const yamlSeq = executeYaml(
+    { text: 'users:\r\n  - name: Alice # lead\r\n    age: 30\r\n    color: "#fff" # hex\r\n  - name: Bob\r\n    age: 25\r\n' },
+    { direction: 'yaml-to-json' }
+  );
+  assert.equal(yamlSeq.success, true);
+  assert.deepEqual(yamlSeq.result, {
+    users: [
+      { name: 'Alice', age: 30, color: '#fff' },
+      { name: 'Bob', age: 25 }
+    ]
+  });
+
+  const yamlQuotedKey = executeYaml({ data: { 'a:b': 'val', normal: 1 } }, { direction: 'json-to-yaml' });
+  assert.equal(yamlQuotedKey.success, true);
+  assert.match(yamlQuotedKey.result, /"a:b": val/);
+
+  const deepYaml = Array.from({ length: 140 }, (_, i) => `${'  '.repeat(i)}k${i}:`).join('\n') + '\n' + '  '.repeat(140) + 'leaf: 1';
+  const yamlTooDeep = executeYaml({ text: deepYaml }, { direction: 'yaml-to-json' });
+  assert.equal(yamlTooDeep.success, false);
+
+  // 4. file-transformer: XML quoted > and recursion depth cap
+  const ftXml = await executeFileTx({ data: '<rule expr="a > b">ok &#10; &#x21;</rule>', from: 'xml', to: 'json' });
+  assert.equal(ftXml.success, true);
+  const ftParsed = JSON.parse(ftXml.data.output);
+  assert.equal(ftParsed.rule._attributes.expr, 'a > b');
+  assert.equal(ftParsed.rule._text, 'ok \n !');
+
+  const deepXml = '<a>'.repeat(270) + 'x' + '</a>'.repeat(270);
+  const ftTooDeep = await executeFileTx({ data: deepXml, from: 'xml', to: 'json' });
+  assert.equal(ftTooDeep.success, false);
+
+  // 5. xml-parser: backslash before closing quote, numeric entities, empty != 0
+  const xmlBackslash = executeXml({ xml: '<root><path dir="C:\\"/><msg>a&#10;b&#x20;c&amp;#10;</msg><item><price></price></item></root>' });
+  assert.equal(xmlBackslash.success, true);
+  assert.equal(xmlBackslash.result._children[0]._attributes.dir, 'C:\\');
+  assert.equal(xmlBackslash.result._children[1]._text, 'a\nb c&#10;');
+
+  const xmlEmptyZero = executeXml(
+    { xml: '<root><item><price></price></item><item><price>0</price></item></root>' },
+    { operation: 'query', xpath: '//item[price=0]' }
+  );
+  assert.equal(xmlEmptyZero.success, true);
+  assert.equal(Array.isArray(xmlEmptyZero.result), false);
+  assert.equal(xmlEmptyZero.result._children[0]._text, '0');
+
+  // 6. json-transformer: $..prop root-level match and strict array index parsing
+  const jtRec = executeJsonTx(
+    { data: { a: 1, b: { a: 2, c: { a: 3 } } } },
+    { operation: 'query', path: '$..a' }
+  );
+  assert.equal(jtRec.success, true);
+  assert.deepEqual(jtRec.data, [1, 2, 3]);
+
+  const jtKey = executeJsonTx(
+    { data: { '1abc': 'hit', list: ['zero', 'one'] } },
+    { operation: 'query', path: '$[1abc]' }
+  );
+  assert.equal(jtKey.success, true);
+  assert.equal(jtKey.data, 'hit');
 });

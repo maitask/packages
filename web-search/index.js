@@ -68,6 +68,10 @@ function buildConfig(input, options, context) {
     var maxResponseBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
         ? Math.min(Math.max(Math.trunc(rawMaxBytes), 1024), 10 * 1024 * 1024)
         : 5 * 1024 * 1024;
+    var rawRetries = Number(baseConfig.retries);
+    var retries = Number.isFinite(rawRetries)
+        ? Math.min(Math.max(Math.trunc(rawRetries), 0), 3)
+        : 2;
 
     var limitSource = safeInput.limit !== undefined ? safeInput.limit : baseConfig.limit;
     var limit = typeof limitSource === 'number' ? limitSource : 10;
@@ -104,6 +108,7 @@ function buildConfig(input, options, context) {
         nextPageToken: nextPageTokenVal || null,
         timeoutMs: timeoutMs,
         maxResponseBytes: maxResponseBytes,
+        retries: retries,
         allowPrivateHosts: allowPrivateHosts,
         baseUrl: baseConfig.baseUrl ? normalizeBaseUrl(baseConfig.baseUrl, allowPrivateHosts) : null,
         engineBaseUrls: normalizeEngineBaseUrls(baseConfig.engineBaseUrls, allowPrivateHosts)
@@ -244,6 +249,8 @@ async function searchGoogle(config) {
 }
 
 async function fetchPage(url, config) {
+    var MAX_SEARCH_RETRIES = Number.isFinite(config.retries) ? config.retries : 2;
+    var RETRYABLE_SEARCH_STATUSES = { 408: true, 429: true, 500: true, 502: true, 503: true, 504: true };
     var requestHeaders = mergeObjects({
         'User-Agent': 'Mozilla/5.0 (compatible; MaitaskWebSearch/1.0)',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -252,47 +259,77 @@ async function fetchPage(url, config) {
     var timeoutMs = config.timeoutMs || 30000;
     var maxBytes = config.maxResponseBytes || (5 * 1024 * 1024);
     var runtimeFetch = usesMaitaskRuntimeFetch();
-    var controller = runtimeFetch ? null : new AbortController();
-    var timer = runtimeFetch ? null : setTimeout(function () { controller.abort(); }, timeoutMs);
+    var deadlineAt = Date.now() + timeoutMs;
 
-    try {
-        var fetchInit = {
-            method: 'GET',
-            headers: requestHeaders,
-            redirect: 'manual',
-            timeoutMs: timeoutMs
-        };
-        if (runtimeFetch) {
-            fetchInit.maxResponseBytes = maxBytes;
-        } else {
-            fetchInit.signal = controller.signal;
-        }
-
-        var response = await fetch(url, fetchInit);
-        if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-            if (response && response.body && typeof response.body.cancel === 'function') {
-                try { await response.body.cancel(); } catch (_err) {}
-            }
-            throw new Error('Search engine redirects are not allowed');
-        }
-        if (!response.ok) {
-            if (response && response.body && typeof response.body.cancel === 'function') {
-                try { await response.body.cancel(); } catch (_err) {}
-            }
-            throw new Error('Search request failed with status ' + response.status);
-        }
-
-        return await readBoundedText(response, maxBytes);
-    } catch (err) {
-        if (err && err.name === 'AbortError') {
+    for (var attempt = 0; attempt <= MAX_SEARCH_RETRIES; attempt += 1) {
+        var remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
             throw new Error('Search request timed out after ' + timeoutMs + 'ms');
         }
-        throw err;
-    } finally {
-        if (timer !== null) {
-            clearTimeout(timer);
+        var controller = runtimeFetch ? null : new AbortController();
+        var timer = runtimeFetch ? null : setTimeout(function () { controller.abort(); }, remainingMs);
+
+        try {
+            var fetchInit = {
+                method: 'GET',
+                headers: requestHeaders,
+                redirect: 'manual',
+                timeoutMs: remainingMs
+            };
+            if (runtimeFetch) {
+                fetchInit.maxResponseBytes = maxBytes;
+            } else {
+                fetchInit.signal = controller.signal;
+            }
+
+            var response = await fetch(url, fetchInit);
+            if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+                if (response && response.body && typeof response.body.cancel === 'function') {
+                    try { await response.body.cancel(); } catch (_err) {}
+                }
+                var redirectErr = new Error('Search engine redirects are not allowed');
+                redirectErr.nonRetryable = true;
+                throw redirectErr;
+            }
+            if (!response.ok) {
+                if (response && response.body && typeof response.body.cancel === 'function') {
+                    try { await response.body.cancel(); } catch (_err) {}
+                }
+                if (attempt < MAX_SEARCH_RETRIES && RETRYABLE_SEARCH_STATUSES[response.status]) {
+                    var waitMs = Math.max(10, Math.round(Math.min(1500, 75 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+                    if (deadlineAt - Date.now() > waitMs) {
+                        await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
+                        continue;
+                    }
+                }
+                var statusErr = new Error('Search request failed with status ' + response.status);
+                statusErr.nonRetryable = true;
+                throw statusErr;
+            }
+
+            return await readBoundedText(response, maxBytes);
+        } catch (err) {
+            if (err && err.nonRetryable) {
+                throw err;
+            }
+            if (err && err.name === 'AbortError') {
+                throw new Error('Search request timed out after ' + timeoutMs + 'ms');
+            }
+            if (attempt < MAX_SEARCH_RETRIES) {
+                var retryWait = Math.max(10, Math.round(Math.min(1500, 75 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+                if (deadlineAt - Date.now() > retryWait) {
+                    await new Promise(function (resolve) { setTimeout(resolve, retryWait); });
+                    continue;
+                }
+            }
+            throw err;
+        } finally {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
         }
     }
+    throw new Error('Search request failed');
 }
 
 function buildSearchError(engine, _url, err) {
@@ -315,17 +352,13 @@ function parseDuckDuckGo(html, limit, includeSnippets) {
     resultBlocks.shift(); // Remove first element that doesn't contain a result
 
     var rank = 1;
-    var foundCount = 0;
+    var seenUrls = new Set();
 
     for (var i = 0; i < resultBlocks.length && results.length < limit; i++) {
         var block = resultBlocks[i];
 
         // Extract URL
         var urlMatch = block.match(/href="(https?:\/\/[^"]+)"/);
-        if (!urlMatch) {
-            // Try alternative URL pattern
-            urlMatch = block.match(/<a rel="nofollow noopener noreferrer" href="(https?:\/\/[^"]+)"/);
-        }
         if (!urlMatch) continue;
         var url = cleanUrl(urlMatch[1]);
 
@@ -334,19 +367,21 @@ function parseDuckDuckGo(html, limit, includeSnippets) {
         if (!titleMatch) continue;
         var title = cleanText(titleMatch[1]);
 
-        // Extract snippet
+        // Extract snippet without nested [\s\S]*? backtracking
         var snippet = '';
         if (includeSnippets) {
-            var snippetMatch = block.match(/<a[^>]*>[\s\S]*?<\/a>[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>|<div class="result__snippet"[^>]*>([\s\S]*?)<\/div>/i);
+            var snippetMatch =
+                block.match(/<(?:a|div|span)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i) ||
+                block.match(/<div[^>]*>([^<]{15,})<\/div>/i);
             if (snippetMatch) {
-                snippet = cleanText(snippetMatch[1] || snippetMatch[2] || '');
+                snippet = cleanText(snippetMatch[1] || '');
             }
         }
 
         if (url && title && url.length > 10 && title.length > 3 && isValidUrl(url)) {
-            if (!isAdResult(url, title) && !hasDuplicateUrl(results, url)) {
+            if (!isAdResult(url, title) && !seenUrls.has(url)) {
+                seenUrls.add(url);
                 results.push(buildResult(rank++, title, url, snippet, 'duckduckgo'));
-                foundCount++;
             }
         }
     }
@@ -359,67 +394,61 @@ function parseBing(html, limit, includeSnippets) {
         return results;
     }
 
-    // Improved patterns for Bing search results
     // Look for li elements with class containing "b_algo" which are the main results
     var algoStart = html.indexOf('<li class="b_algo"');
     var algoEnd = -1;
-    var foundCount = 0;
+    var seenUrls = new Set();
 
     while (algoStart !== -1 && results.length < limit) {
         algoEnd = html.indexOf('</li>', algoStart);
         if (algoEnd === -1) break;
 
-        var block = html.substring(algoStart, algoEnd + 4);
-        // Move to end of current block for next search
-        var nextSearch = algoEnd + 4;
+        var block = html.substring(algoStart, algoEnd + 5);
+        var nextSearch = algoEnd + 5;
 
-        // Extract URL - try different patterns
+        // Extract title and URL from <h2> without nested multi-wildcard regexes
         var url = '';
-        var urlMatch = block.match(/<h2[^>]*>[\s\S]*?<a[^>]+href="(https?:\/\/[^"]+)"/i);
-        if (urlMatch) {
-            url = cleanUrl(urlMatch[1]);
-        } else {
-            // Try the citation pattern
-            urlMatch = block.match(/<cite[^>]*>(.*?)<\/cite>/);
-            if (urlMatch) {
-                var rawUrl = urlMatch[1].replace(/<[^>]*>/g, '').replace(/http:\/\//, '').replace(/https:\/\//, '');
-                if (rawUrl.startsWith('www.')) rawUrl = 'https://' + rawUrl;
-                else rawUrl = 'https://' + rawUrl;
-                url = cleanUrl(rawUrl);
-            }
-        }
-
-        // Extract title
         var title = '';
         var titleMatch = block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
         if (titleMatch) {
-            // Extract from the anchor tag inside h2 to exclude other elements
-            var innerTitleMatch = titleMatch[1].match(/<a[^>]*>([\s\S]*?)<\/a>/i);
-            if (innerTitleMatch) {
-                title = cleanText(innerTitleMatch[1]);
+            var h2Inner = titleMatch[1];
+            var anchorMatch = h2Inner.match(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+            if (anchorMatch) {
+                url = cleanUrl(anchorMatch[1]);
+                title = cleanText(anchorMatch[2]);
             } else {
-                title = cleanText(titleMatch[1]);
+                var anyAnchor = h2Inner.match(/<a[^>]*>([\s\S]*?)<\/a>/i);
+                title = cleanText(anyAnchor ? anyAnchor[1] : h2Inner);
+            }
+        }
+
+        if (!url) {
+            var citeMatch = block.match(/<cite[^>]*>([\s\S]*?)<\/cite>/i);
+            if (citeMatch) {
+                var rawCite = citeMatch[1].replace(/<[^>]*>/g, '').trim();
+                var rawUrl = /^https?:\/\//i.test(rawCite) ? rawCite : 'https://' + rawCite;
+                url = cleanUrl(rawUrl);
             }
         }
 
         // Extract snippet
         var snippet = '';
         if (includeSnippets) {
-            // Look for snippets typically in <p> tags or <div class="b_paractl">
-            var snippetMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>|<div class="b_paractl"[^>]*>([\s\S]*?)<\/div>/i);
+            var snippetMatch =
+                block.match(/<p[^>]*>([\s\S]*?)<\/p>/i) ||
+                block.match(/<div[^>]*class="[^"]*b_paractl[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
             if (snippetMatch) {
-                snippet = cleanText(snippetMatch[1] || snippetMatch[2] || '');
+                snippet = cleanText(snippetMatch[1] || '');
             }
         }
 
         if (url && title && url.length > 10 && title.length > 3 && isValidUrl(url)) {
-            if (!isAdResult(url, title) && !hasDuplicateUrl(results, url)) {
+            if (!isAdResult(url, title) && !seenUrls.has(url)) {
+                seenUrls.add(url);
                 results.push(buildResult(results.length + 1, title, url, snippet, 'bing'));
-                foundCount++;
             }
         }
 
-        // Find next algorithm block
         algoStart = html.indexOf('<li class="b_algo"', nextSearch);
     }
     return results;
@@ -431,52 +460,39 @@ function parseGoogle(html, limit, includeSnippets) {
         return results;
     }
 
-    // Improved Google search result parsing following modern structures
-    // Look for <div class="g" blocks which represent results in Google modern format
     var blocks = html.split('<div class="g"');
-    blocks.shift(); // Remove first element as it doesn't contain a result
-
-    var foundCount = 0;
+    blocks.shift();
+    var seenUrls = new Set();
 
     for (var i = 0; i < blocks.length && results.length < limit; i++) {
         var block = blocks[i];
 
-        // Extract title and URL from the <h3> element and its <a> tag
-        var titleMatch = block.match(/<h3[^>]*>[\s\S]*?<a[^>]+href="(https?:\/\/[^"]+)"[\s\S]*?>([\s\S]*?)<\/a>|<a[^>]+href="(https?:\/\/[^"]+)"[\s\S]*?<h3[^>]*>([\s\S]*?)<\/h3>/i);
-        if (!titleMatch) continue;
+        // Two-step extraction avoids nested [\s\S]*? backtracking
+        var h3Match = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+        if (!h3Match) continue;
+        var title = cleanText(h3Match[1]);
 
-        var url, title;
-        if (titleMatch[1]) {
-            // Pattern 1: <h3><a href="url">title</a></h3>
-            url = cleanUrl(titleMatch[1]);
-            title = cleanText(titleMatch[2]);
-        } else {
-            // Pattern 2: <a href="url"><h3>title</h3></a>
-            url = cleanUrl(titleMatch[3]);
-            title = cleanText(titleMatch[4]);
-        }
+        var anchorMatch =
+            h3Match[1].match(/<a[^>]+href="(https?:\/\/[^"]+)"/i) ||
+            block.match(/<a[^>]+href="(https?:\/\/[^"]+)"/i);
+        if (!anchorMatch) continue;
+        var url = cleanUrl(anchorMatch[1]);
 
-        // Extract snippet if requested
         var snippet = '';
         if (includeSnippets) {
-            // Look for class with common snippet identifiers like yDYNvb or VwiC3b or MUxRK
-            var snippetMatch = block.match(/<span[^>]*class="[^"]*(?:DUTUAc|yDYNvb|VwiC3b|MUxRK)[^"]*"[^>]*>([\s\S]*?)<\/span>|<div[^>]*class="[^"]*(?:VwiC3b|MUxRK)[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+            var snippetMatch =
+                block.match(/<span[^>]*class="[^"]*(?:DUTUAc|yDYNvb|VwiC3b|MUxRK)[^"]*"[^>]*>([\s\S]*?)<\/span>/i) ||
+                block.match(/<div[^>]*class="[^"]*(?:VwiC3b|MUxRK)[^"]*"[^>]*>([\s\S]*?)<\/div>/i) ||
+                block.match(/<div[^>]*class="[^"]*D\(a,FAT4c,ZDlqHc,NcNeq[^"]*"[^>]*>([^<]+)<\/div>/);
             if (snippetMatch) {
-                snippet = cleanText(snippetMatch[1] || snippetMatch[2] || '');
-            } else if (!snippet) {
-                // Alternative: Look for regular text content between result blocks
-                var textMatch = block.match(/<div[^>]*class="[^"]*D\(a,FAT4c,ZDlqHc,NcNeq[^"]*"[^>]*>(.*?)<\/div>/);
-                if (textMatch) {
-                    snippet = cleanText(textMatch[1]);
-                }
+                snippet = cleanText(snippetMatch[1] || '');
             }
         }
 
-        // Validate results before adding
         if (url && title && url.length > 10 && title.length > 3 && isValidUrl(url)) {
-            if (!isAdResult(url, title) && !hasDuplicateUrl(results, url)) {
+            if (!isAdResult(url, title) && !seenUrls.has(url)) {
+                seenUrls.add(url);
                 results.push(buildResult(results.length + 1, title, url, snippet, 'google'));
-                foundCount++;
             }
         }
     }

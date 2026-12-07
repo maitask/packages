@@ -9,6 +9,8 @@ const DEFAULT_BASE_URL = 'https://api.github.com';
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
+const MAX_READ_RETRIES = 2;
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 const ACTION_FIELDS = Object.freeze({
   listRepositories: new Set([
@@ -337,59 +339,76 @@ async function githubRequest(config, request) {
   const deadlineAt = Date.now() + config.timeoutMs;
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   const headers = buildRequestHeaders(config.token, request.headers, request.body !== undefined);
-  let url = buildUrl(config.baseUrl, request.path, request.query);
-  let redirects = 0;
+  const isIdempotentRead = request.method === 'GET' || request.method === 'HEAD';
+  const maxRetries = isIdempotentRead ? MAX_READ_RETRIES : 0;
 
   try {
-    while (true) {
-      const remainingMs = deadlineAt - Date.now();
-      if (remainingMs <= 0) throw timeoutFailure();
-      let response;
-      try {
-        response = await fetch(url.href, {
-          method: request.method,
-          headers,
-          body: request.body === undefined ? undefined : JSON.stringify(request.body),
-          redirect: 'manual',
-          signal: controller.signal,
-          timeoutMs: remainingMs,
-          maxResponseBytes: config.maxResponseBytes
-        });
-      } catch {
-        if (controller.signal.aborted || Date.now() >= deadlineAt) throw timeoutFailure();
-        throw upstreamFailure();
-      }
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      let url = buildUrl(config.baseUrl, request.path, request.query);
+      let redirects = 0;
 
-      if (isRedirectStatus(response.status)) {
-        if (request.method !== 'GET' && request.method !== 'HEAD') throw redirectFailure();
-        if (redirects >= MAX_REDIRECTS) throw redirectFailure();
-        const location = response.headers.get('location');
-        if (!location) throw redirectFailure();
-        let next;
+      while (true) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) throw timeoutFailure();
+        let response;
         try {
-          next = new URL(location, url);
+          response = await fetch(url.href, {
+            method: request.method,
+            headers,
+            body: request.body === undefined ? undefined : JSON.stringify(request.body),
+            redirect: 'manual',
+            signal: controller.signal,
+            timeoutMs: remainingMs,
+            maxResponseBytes: config.maxResponseBytes
+          });
         } catch {
-          throw redirectFailure();
+          if (controller.signal.aborted || Date.now() >= deadlineAt) throw timeoutFailure();
+          if (attempt < maxRetries) {
+            await sleepWithRetryBudget(attempt, null, deadlineAt);
+            break;
+          }
+          throw upstreamFailure();
         }
-        if (next.origin !== config.origin || next.username || next.password || next.hash) {
-          throw redirectFailure();
-        }
-        if (response.body && typeof response.body.cancel === 'function') {
-          await response.body.cancel().catch(() => {});
-        }
-        url = next;
-        redirects += 1;
-        continue;
-      }
 
-      const bytes = await readResponseBytes(response, config.maxResponseBytes, controller);
-      const rateLimit = extractRateLimit(response.headers);
-      if (!response.ok) {
-        throw apiFailure(response.status, rateLimit);
+        if (isRedirectStatus(response.status)) {
+          if (request.method !== 'GET' && request.method !== 'HEAD') throw redirectFailure();
+          if (redirects >= MAX_REDIRECTS) throw redirectFailure();
+          const location = response.headers.get('location');
+          if (!location) throw redirectFailure();
+          let next;
+          try {
+            next = new URL(location, url);
+          } catch {
+            throw redirectFailure();
+          }
+          if (next.origin !== config.origin || next.username || next.password || next.hash) {
+            throw redirectFailure();
+          }
+          if (response.body && typeof response.body.cancel === 'function') {
+            await response.body.cancel().catch(() => {});
+          }
+          url = next;
+          redirects += 1;
+          continue;
+        }
+
+        const bytes = await readResponseBytes(response, config.maxResponseBytes, controller);
+        const rateLimit = extractRateLimit(response.headers);
+        if (!response.ok) {
+          if (attempt < maxRetries && RETRYABLE_STATUSES.has(response.status)) {
+            const retryAfter = response.headers && typeof response.headers.get === 'function'
+              ? response.headers.get('retry-after')
+              : null;
+            await sleepWithRetryBudget(attempt, retryAfter, deadlineAt);
+            break;
+          }
+          throw apiFailure(response.status, rateLimit);
+        }
+        const body = parseResponseBody(bytes, request.responseType || 'json', response.status);
+        return { body, rateLimit, status: response.status, redirects };
       }
-      const body = parseResponseBody(bytes, request.responseType || 'json', response.status);
-      return { body, rateLimit, status: response.status, redirects };
     }
+    throw upstreamFailure();
   } catch (error) {
     if (error instanceof GitHubFailure) throw error;
     if (controller.signal.aborted || Date.now() >= deadlineAt) throw timeoutFailure();
@@ -397,6 +416,27 @@ async function githubRequest(config, request) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function sleepWithRetryBudget(attempt, retryAfterHeader, deadlineAt) {
+  let delayMs = Math.min(2000, 50 * Math.pow(2, attempt));
+  if (typeof retryAfterHeader === 'string' && retryAfterHeader.trim()) {
+    const trimmed = retryAfterHeader.trim();
+    if (/^\d+$/.test(trimmed)) {
+      delayMs = Math.min(2000, Number(trimmed) * 1000);
+    } else {
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed)) {
+        delayMs = Math.min(2000, Math.max(0, parsed - Date.now()));
+      }
+    }
+  }
+  const jittered = Math.max(10, Math.round(delayMs * (0.75 + Math.random() * 0.5)));
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= jittered) {
+    throw timeoutFailure();
+  }
+  await new Promise(resolve => setTimeout(resolve, jittered));
 }
 
 async function readResponseBytes(response, maxResponseBytes, controller) {
@@ -980,22 +1020,89 @@ function isRedirectStatus(status) {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
+function isPrivateOrLocalIpv4(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function parseIpv6Hextets(address) {
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = part => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (!token) return null;
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = token.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (!v4) return null;
+        const octets = v4.slice(1).map(Number);
+        if (octets.some(o => o < 0 || o > 255)) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
 function isPrivateOrLocalHost(hostname) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
-  if (host === '::' || host === '::1' || host.startsWith('fc') || host.startsWith('fd') ||
-      host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === 'local' ||
+    host === 'internal' ||
+    host === 'localdomain' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain')
+  ) {
     return true;
   }
-  if (host.startsWith('::ffff:')) return isPrivateOrLocalHost(host.slice(7));
-  const parts = host.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+  if (host.includes(':')) {
+    const clean = host.split('%')[0];
+    const hextets = parseIpv6Hextets(clean);
+    if (!hextets) return true;
+    const allZero = hextets.every(part => part === 0);
+    const isLoopback = hextets.slice(0, 7).every(part => part === 0) && hextets[7] === 1;
+    if (allZero || isLoopback) return true;
+    if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
     return false;
   }
-  return parts[0] === 0 || parts[0] === 10 || parts[0] === 127 ||
-    (parts[0] === 169 && parts[1] === 254) ||
-    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-    (parts[0] === 192 && parts[1] === 168);
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4) return false;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  const c = Number(ipv4[3]);
+  const d = Number(ipv4[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  return isPrivateOrLocalIpv4(a, b);
 }
 
 function validationFailure() {

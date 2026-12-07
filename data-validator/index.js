@@ -42,9 +42,10 @@ async function execute(input = {}, options = {}, context = {}) {
             schema = await fetchSchemaFromUrl(config.schema_url, config.allowPrivateHosts);
         }
 
+        const validationContext = { regexCache: new Map() };
         const validationResults = Array.isArray(data)
-            ? validateArray(data, schema, config)
-            : validateObject(data, schema, config);
+            ? validateArray(data, schema, config, validationContext)
+            : validateObject(data, schema, config, validationContext);
 
         const summary = generateValidationSummary(validationResults);
 
@@ -135,6 +136,23 @@ function normalizeValidationMode(value) {
 const MAX_SCHEMA_BYTES = 1024 * 1024;
 const MAX_SCHEMA_DEPTH = 64;
 const MAX_PATTERN_LENGTH = 512;
+const MAX_REGEX_CACHE_ENTRIES = 1024;
+
+function getCachedRegex(patternStr, regexCache) {
+    if (regexCache && regexCache.has(patternStr)) {
+        return regexCache.get(patternStr);
+    }
+    let compiled = null;
+    try {
+        compiled = new RegExp(patternStr);
+    } catch {
+        compiled = null;
+    }
+    if (regexCache && regexCache.size < MAX_REGEX_CACHE_ENTRIES) {
+        regexCache.set(patternStr, compiled);
+    }
+    return compiled;
+}
 const CRITICAL_RULES = new Set([
     'required',
     'datatype',
@@ -332,12 +350,12 @@ function parseIpv6Hextets(address) {
     return [...left, ...new Array(missing).fill(0), ...right];
 }
 
-function validateArray(data, schema, config) {
+function validateArray(data, schema, config, validationContext) {
     const results = [];
 
     for (let i = 0; i < data.length; i++) {
         const item = data[i];
-        const itemResult = validateItem(item, schema, config, i);
+        const itemResult = validateItem(item, schema, config, i, validationContext);
         results.push(itemResult);
 
         if (config.stop_on_first_error && !itemResult.valid) {
@@ -348,19 +366,19 @@ function validateArray(data, schema, config) {
     return results;
 }
 
-function validateObject(data, schema, config) {
-    const result = validateItem(data, schema, config, 0);
+function validateObject(data, schema, config, validationContext) {
+    const result = validateItem(data, schema, config, 0, validationContext);
     return [result];
 }
 
-function validateItem(item, schema, config, index) {
+function validateItem(item, schema, config, index, validationContext) {
     const errors = [];
     const warnings = [];
     const collected = [];
 
     // Schema validation
     if (schema) {
-        const schemaErrors = validateAgainstSchema(item, schema);
+        const schemaErrors = validateAgainstSchema(item, schema, validationContext);
         collected.push(...schemaErrors);
     }
 
@@ -415,9 +433,9 @@ function validateItem(item, schema, config, index) {
     };
 }
 
-function validateAgainstSchema(item, schema) {
+function validateAgainstSchema(item, schema, validationContext = { regexCache: new Map() }) {
     try {
-        return validateSchemaValue(item, schema, 'root', schema, 0, new Set());
+        return validateSchemaValue(item, schema, 'root', schema, 0, new Set(), validationContext, new Map());
     } catch (error) {
         const errors = [];
         errors.push({
@@ -430,7 +448,16 @@ function validateAgainstSchema(item, schema) {
     }
 }
 
-function validateSchemaValue(value, schema, path, rootSchema, depth = 0, visitedRefs = new Set()) {
+function validateSchemaValue(
+    value,
+    schema,
+    path,
+    rootSchema,
+    depth = 0,
+    visitedRefs = new Set(),
+    validationContext = { regexCache: new Map() },
+    activeObjRefs = new Map()
+) {
     if (depth > MAX_SCHEMA_DEPTH) {
         return [schemaError(path, 'schema', `Schema validation exceeded maximum recursion depth (${MAX_SCHEMA_DEPTH})`)];
     }
@@ -447,10 +474,43 @@ function validateSchemaValue(value, schema, path, rootSchema, depth = 0, visited
         if (visitedRefs.has(refKey)) {
             return [schemaError(path, '$ref', `Circular JSON Schema $ref detected: ${refKey}`)];
         }
+        const trackObj = value !== null && typeof value === 'object';
+        let objRefSet = null;
+        if (trackObj) {
+            objRefSet = activeObjRefs.get(value);
+            if (objRefSet && objRefSet.has(refKey)) {
+                return [schemaError(path, '$ref', `Circular JSON Schema $ref detected: ${refKey}`)];
+            }
+        }
         const resolvedRef = resolveSchemaRef(rootSchema, refKey);
         const nextVisited = new Set(visitedRefs);
         nextVisited.add(refKey);
-        return validateSchemaValue(value, resolvedRef, path, rootSchema, depth + 1, nextVisited);
+        if (trackObj) {
+            if (!objRefSet) {
+                objRefSet = new Set();
+                activeObjRefs.set(value, objRefSet);
+            }
+            objRefSet.add(refKey);
+        }
+        try {
+            return validateSchemaValue(
+                value,
+                resolvedRef,
+                path,
+                rootSchema,
+                depth + 1,
+                nextVisited,
+                validationContext,
+                activeObjRefs
+            );
+        } finally {
+            if (trackObj && objRefSet) {
+                objRefSet.delete(refKey);
+                if (objRefSet.size === 0) {
+                    activeObjRefs.delete(value);
+                }
+            }
+        }
     }
 
     const resolvedSchema = schema;
@@ -475,43 +535,43 @@ function validateSchemaValue(value, schema, path, rootSchema, depth = 0, visited
 
     if (resolvedSchema.allOf) {
         for (const subSchema of ensureArray(resolvedSchema.allOf)) {
-            errors.push(...validateSchemaValue(value, subSchema, path, rootSchema, depth + 1, new Set(visitedRefs)));
+            errors.push(...validateSchemaValue(value, subSchema, path, rootSchema, depth + 1, new Set(visitedRefs), validationContext, activeObjRefs));
         }
     }
 
     if (resolvedSchema.anyOf) {
         const candidates = ensureArray(resolvedSchema.anyOf);
-        if (!candidates.some(subSchema => validateSchemaValue(value, subSchema, path, rootSchema, depth + 1, new Set(visitedRefs)).length === 0)) {
+        if (!candidates.some(subSchema => validateSchemaValue(value, subSchema, path, rootSchema, depth + 1, new Set(visitedRefs), validationContext, activeObjRefs).length === 0)) {
             errors.push(schemaError(path, 'anyOf', 'Value does not match any allowed schema'));
         }
     }
 
     if (resolvedSchema.oneOf) {
         const candidates = ensureArray(resolvedSchema.oneOf);
-        const matches = candidates.filter(subSchema => validateSchemaValue(value, subSchema, path, rootSchema, depth + 1, new Set(visitedRefs)).length === 0);
+        const matches = candidates.filter(subSchema => validateSchemaValue(value, subSchema, path, rootSchema, depth + 1, new Set(visitedRefs), validationContext, activeObjRefs).length === 0);
         if (matches.length !== 1) {
             errors.push(schemaError(path, 'oneOf', `Value must match exactly one schema, matched ${matches.length}`));
         }
     }
 
-    if (resolvedSchema.not && validateSchemaValue(value, resolvedSchema.not, path, rootSchema, depth + 1, new Set(visitedRefs)).length === 0) {
+    if (resolvedSchema.not && validateSchemaValue(value, resolvedSchema.not, path, rootSchema, depth + 1, new Set(visitedRefs), validationContext, activeObjRefs).length === 0) {
         errors.push(schemaError(path, 'not', 'Value matches a schema it must not match'));
     }
 
     if (typeof value === 'string') {
-        validateStringConstraints(value, resolvedSchema, path, errors);
+        validateStringConstraints(value, resolvedSchema, path, errors, validationContext);
     } else if (typeof value === 'number' && Number.isFinite(value)) {
         validateNumberConstraints(value, resolvedSchema, path, errors);
     } else if (Array.isArray(value)) {
-        validateArrayConstraints(value, resolvedSchema, path, rootSchema, errors, depth + 1);
+        validateArrayConstraints(value, resolvedSchema, path, rootSchema, errors, depth + 1, validationContext, activeObjRefs);
     } else if (isPlainObject(value)) {
-        validateObjectConstraints(value, resolvedSchema, path, rootSchema, errors, depth + 1);
+        validateObjectConstraints(value, resolvedSchema, path, rootSchema, errors, depth + 1, visitedRefs, validationContext, activeObjRefs);
     }
 
     return errors;
 }
 
-function validateStringConstraints(value, schema, path, errors) {
+function validateStringConstraints(value, schema, path, errors, validationContext) {
     if (schema.minLength !== undefined && value.length < schema.minLength) {
         errors.push(schemaError(path, 'minLength', `String length must be at least ${schema.minLength}`));
     }
@@ -523,13 +583,11 @@ function validateStringConstraints(value, schema, path, errors) {
         if (patternStr.length > MAX_PATTERN_LENGTH) {
             errors.push(schemaError(path, 'pattern', `Schema pattern exceeds maximum length of ${MAX_PATTERN_LENGTH}`));
         } else {
-            try {
-                const regex = new RegExp(patternStr);
-                if (!regex.test(value)) {
-                    errors.push(schemaError(path, 'pattern', `String does not match pattern ${patternStr}`));
-                }
-            } catch {
+            const regex = getCachedRegex(patternStr, validationContext && validationContext.regexCache);
+            if (!regex) {
                 errors.push(schemaError(path, 'pattern', `Invalid schema pattern ${patternStr}`));
+            } else if (!regex.test(value)) {
+                errors.push(schemaError(path, 'pattern', `String does not match pattern ${patternStr}`));
             }
         }
     }
@@ -562,7 +620,7 @@ function validateNumberConstraints(value, schema, path, errors) {
     }
 }
 
-function validateArrayConstraints(value, schema, path, rootSchema, errors, depth = 1) {
+function validateArrayConstraints(value, schema, path, rootSchema, errors, depth = 1, validationContext = { regexCache: new Map() }, activeObjRefs = new Map()) {
     if (schema.minItems !== undefined && value.length < schema.minItems) {
         errors.push(schemaError(path, 'minItems', `Array must contain at least ${schema.minItems} item(s)`));
     }
@@ -576,7 +634,7 @@ function validateArrayConstraints(value, schema, path, rootSchema, errors, depth
     if (Array.isArray(schema.items)) {
         schema.items.forEach((itemSchema, index) => {
             if (index < value.length) {
-                errors.push(...validateSchemaValue(value[index], itemSchema, `${path}[${index}]`, rootSchema, depth, new Set()));
+                errors.push(...validateSchemaValue(value[index], itemSchema, `${path}[${index}]`, rootSchema, depth, new Set(), validationContext, activeObjRefs));
             }
         });
         if (schema.additionalItems === false && value.length > schema.items.length) {
@@ -584,17 +642,17 @@ function validateArrayConstraints(value, schema, path, rootSchema, errors, depth
         } else if (schema.additionalItems && typeof schema.additionalItems === 'object') {
             value.slice(schema.items.length).forEach((item, offset) => {
                 const index = schema.items.length + offset;
-                errors.push(...validateSchemaValue(item, schema.additionalItems, `${path}[${index}]`, rootSchema, depth, new Set()));
+                errors.push(...validateSchemaValue(item, schema.additionalItems, `${path}[${index}]`, rootSchema, depth, new Set(), validationContext, activeObjRefs));
             });
         }
     } else if (schema.items && typeof schema.items === 'object') {
         value.forEach((item, index) => {
-            errors.push(...validateSchemaValue(item, schema.items, `${path}[${index}]`, rootSchema, depth, new Set()));
+            errors.push(...validateSchemaValue(item, schema.items, `${path}[${index}]`, rootSchema, depth, new Set(), validationContext, activeObjRefs));
         });
     }
 
     if (schema.contains) {
-        const matchCount = value.filter(item => validateSchemaValue(item, schema.contains, path, rootSchema, depth, new Set()).length === 0).length;
+        const matchCount = value.filter(item => validateSchemaValue(item, schema.contains, path, rootSchema, depth, new Set(), validationContext, activeObjRefs).length === 0).length;
         const minContains = schema.minContains === undefined ? 1 : schema.minContains;
         if (matchCount < minContains) {
             errors.push(schemaError(path, 'contains', `Array must contain at least ${minContains} matching item(s)`));
@@ -605,7 +663,17 @@ function validateArrayConstraints(value, schema, path, rootSchema, errors, depth
     }
 }
 
-function validateObjectConstraints(value, schema, path, rootSchema, errors, depth = 1) {
+function validateObjectConstraints(
+    value,
+    schema,
+    path,
+    rootSchema,
+    errors,
+    depth = 1,
+    visitedRefs = new Set(),
+    validationContext = { regexCache: new Map() },
+    activeObjRefs = new Map()
+) {
     const keys = Object.keys(value);
     if (schema.minProperties !== undefined && keys.length < schema.minProperties) {
         errors.push(schemaError(path, 'minProperties', `Object must have at least ${schema.minProperties} property/properties`));
@@ -627,7 +695,7 @@ function validateObjectConstraints(value, schema, path, rootSchema, errors, dept
         for (const key of Object.keys(schema.properties)) {
             if (Object.prototype.hasOwnProperty.call(value, key)) {
                 validatedKeys.add(key);
-                errors.push(...validateSchemaValue(value[key], schema.properties[key], joinPath(path, key), rootSchema, depth, new Set()));
+                errors.push(...validateSchemaValue(value[key], schema.properties[key], joinPath(path, key), rootSchema, depth, new Set(), validationContext, activeObjRefs));
             }
         }
     }
@@ -638,17 +706,15 @@ function validateObjectConstraints(value, schema, path, rootSchema, errors, dept
                 errors.push(schemaError(path, 'pattern', `Schema patternProperties key exceeds maximum length of ${MAX_PATTERN_LENGTH}`));
                 continue;
             }
-            let regex;
-            try {
-                regex = new RegExp(pattern);
-            } catch {
+            const regex = getCachedRegex(pattern, validationContext && validationContext.regexCache);
+            if (!regex) {
                 errors.push(schemaError(path, 'pattern', `Invalid schema patternProperties regex ${pattern}`));
                 continue;
             }
             for (const key of keys) {
                 if (regex.test(key)) {
                     validatedKeys.add(key);
-                    errors.push(...validateSchemaValue(value[key], schema.patternProperties[pattern], joinPath(path, key), rootSchema, depth, new Set()));
+                    errors.push(...validateSchemaValue(value[key], schema.patternProperties[pattern], joinPath(path, key), rootSchema, depth, new Set(), validationContext, activeObjRefs));
                 }
             }
         }
@@ -656,7 +722,7 @@ function validateObjectConstraints(value, schema, path, rootSchema, errors, dept
 
     if (schema.propertyNames) {
         for (const key of keys) {
-            errors.push(...validateSchemaValue(key, schema.propertyNames, `${path} property name`, rootSchema, depth, new Set()));
+            errors.push(...validateSchemaValue(key, schema.propertyNames, `${path} property name`, rootSchema, depth, new Set(), validationContext, activeObjRefs));
         }
     }
 
@@ -667,7 +733,7 @@ function validateObjectConstraints(value, schema, path, rootSchema, errors, dept
         }
     } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
         for (const key of extras) {
-            errors.push(...validateSchemaValue(value[key], schema.additionalProperties, joinPath(path, key), rootSchema, depth, new Set()));
+            errors.push(...validateSchemaValue(value[key], schema.additionalProperties, joinPath(path, key), rootSchema, depth, new Set(), validationContext, activeObjRefs));
         }
     }
 
@@ -682,7 +748,7 @@ function validateObjectConstraints(value, schema, path, rootSchema, errors, dept
                     }
                 }
             } else if (dependency && typeof dependency === 'object') {
-                errors.push(...validateSchemaValue(value, dependency, path, rootSchema, depth, new Set()));
+                errors.push(...validateSchemaValue(value, dependency, path, rootSchema, depth, new Set(visitedRefs), validationContext, activeObjRefs));
             }
         }
     }
@@ -698,8 +764,8 @@ function schemaError(field, rule, message) {
 }
 
 function resolveSchemaRef(rootSchema, ref) {
-    if (typeof ref !== 'string' || !ref.startsWith('#')) {
-        throw new Error(`Only local JSON Schema $ref values are supported: ${ref}`);
+    if (typeof ref !== 'string' || (ref !== '#' && !ref.startsWith('#/'))) {
+        throw new Error(`Only local JSON Schema $ref values starting with "#/" are supported: ${ref}`);
     }
     if (ref === '#') return rootSchema;
     const parts = ref

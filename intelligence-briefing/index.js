@@ -417,6 +417,8 @@ async function fetchHackerNewsSource(source, config) {
   const commentDepth = boundedInt(source.commentDepth ?? source.comment_depth, 1, 0, 10);
   const timeoutMs = boundedInt(source.timeoutMs ?? source.timeout_ms, 20000, 1000, 120000);
   const retries = boundedInt(source.retries ?? source.retry_count ?? source.retryCount, 3, 0, 6);
+  const maxItemsFetched = boundedInt(source.maxItemsFetched ?? source.max_items_fetched, 500, 1, 2000);
+  const budget = { fetched: 0, max: maxItemsFetched };
   const stories = [];
 
   for (const storyType of storyTypes) {
@@ -427,15 +429,18 @@ async function fetchHackerNewsSource(source, config) {
     }
 
     const storyItems = await mapWithConcurrency(ids.slice(0, limit), 6, async id => {
+      if (budget.fetched >= budget.max) return null;
+      budget.fetched += 1;
       const raw = await requestJson(`${apiBaseUrl}/item/${encodeURIComponent(String(id))}.json`, timeoutMs, retries);
       if (!raw || raw.type !== 'story') return null;
-      if (includeComments && commentLimit > 0 && commentDepth > 0 && Array.isArray(raw.kids)) {
+      if (includeComments && commentLimit > 0 && commentDepth > 0 && Array.isArray(raw.kids) && budget.fetched < budget.max) {
         raw.comments = await fetchHackerNewsComments(raw.kids, {
           apiBaseUrl,
           commentLimit,
           commentDepth,
           timeoutMs,
-          retries
+          retries,
+          budget
         });
       }
       return normalizeStory(raw, 'hackernews', normalizedType);
@@ -451,7 +456,12 @@ async function fetchHackerNewsSource(source, config) {
 
 async function fetchHackerNewsComments(ids, config, depth = config.commentDepth) {
   if (!Array.isArray(ids) || depth <= 0 || config.commentLimit <= 0) return [];
+  if (config.budget && config.budget.fetched >= config.budget.max) return [];
   const comments = await mapWithConcurrency(ids.slice(0, config.commentLimit), 4, async id => {
+    if (config.budget) {
+      if (config.budget.fetched >= config.budget.max) return null;
+      config.budget.fetched += 1;
+    }
     const raw = await requestJson(
       `${config.apiBaseUrl}/item/${encodeURIComponent(String(id))}.json`,
       config.timeoutMs,
@@ -466,7 +476,7 @@ async function fetchHackerNewsComments(ids, config, depth = config.commentDepth)
       parent: raw.parent || null,
       deleted: Boolean(raw.deleted)
     };
-    if (depth > 1 && Array.isArray(raw.kids)) {
+    if (depth > 1 && Array.isArray(raw.kids) && (!config.budget || config.budget.fetched < config.budget.max)) {
       comment.children = await fetchHackerNewsComments(raw.kids, config, depth - 1);
     }
     return comment;
@@ -550,21 +560,24 @@ async function enrichStories(stories, config) {
     return stories;
   }
 
-  const enriched = [];
-  let fetched = 0;
-  for (const story of stories) {
+  const eligibleIndices = new Set();
+  for (let i = 0; i < stories.length && eligibleIndices.size < config.enrichment.maxArticles; i += 1) {
+    if (stories[i] && stories[i].url) {
+      eligibleIndices.add(i);
+    }
+  }
+
+  return await mapWithConcurrency(stories, 4, async (story, index) => {
     const copy = { ...story };
-    if (story.url && fetched < config.enrichment.maxArticles) {
+    if (eligibleIndices.has(index)) {
       try {
         copy.articleText = await fetchArticleText(story.url, config.enrichment);
-        fetched += 1;
       } catch (error) {
         copy.articleError = redactErrorText(error?.message || String(error), config);
       }
     }
-    enriched.push(copy);
-  }
-  return enriched;
+    return copy;
+  });
 }
 
 async function generateBriefing(stories, config) {

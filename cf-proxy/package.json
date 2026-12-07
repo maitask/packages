@@ -78,11 +78,13 @@
           "url": {
             "type": "string",
             "title": "Url",
+            "description": "Absolute HTTP or HTTPS URL to fetch through the allowlisted read-only proxy.",
             "format": "uri"
           },
           "method": {
             "type": "string",
             "title": "Method",
+            "description": "Read-only HTTP method to send.",
             "enum": [
               "GET",
               "HEAD"
@@ -92,65 +94,142 @@
           "headers": {
             "type": "object",
             "title": "Headers",
+            "description": "Optional non-managed HTTP request headers as string key-value pairs.",
             "additionalProperties": {
               "type": "string"
             },
             "x-advanced": true
-          },
-          "config": {
-            "type": "object",
-            "title": "Config",
-            "properties": {
-              "restrictPaths": {
-                "type": "boolean",
-                "title": "Restrict Paths",
-                "default": false
-              },
-              "allowedPaths": {
-                "type": "array",
-                "title": "Allowed Paths",
-                "items": {
-                  "type": "string",
-                  "title": "Allowed Paths",
-                  "default": "/v2/library"
-                }
-              },
-              "maxRedirects": {
-                "type": "integer",
-                "title": "Max Redirects",
-                "default": 5,
-                "x-advanced": true,
-                "minimum": 0,
-                "maximum": 10
-              },
-              "timeoutMs": {
-                "type": "integer",
-                "title": "Timeout Ms",
-                "default": 30000,
-                "x-advanced": true,
-                "minimum": 10,
-                "maximum": 120000
-              },
-              "maxResponseBytes": {
-                "type": "integer",
-                "title": "Max Response Bytes",
-                "default": 8388608,
-                "x-advanced": true,
-                "minimum": 1,
-                "maximum": 52428800
-              },
-              "allowPrivateHosts": {
-                "type": "boolean",
-                "title": "Allow Private Hosts",
-                "default": false,
-                "x-advanced": true
-              }
-            }
           }
         },
         "required": [
           "url"
         ]
+      },
+      "options": {
+        "type": "object",
+        "properties": {
+          "allowedHosts": {
+            "type": "array",
+            "title": "Allowed Hosts",
+            "description": "Exact hostnames allowed for content requests and content redirects.",
+            "items": {
+              "type": "string"
+            },
+            "x-advanced": true
+          },
+          "allowedAuthHosts": {
+            "type": "array",
+            "title": "Allowed Auth Hosts",
+            "description": "Exact hostnames allowed for Docker registry bearer token realms.",
+            "items": {
+              "type": "string"
+            },
+            "x-advanced": true
+          },
+          "dockerRegistryHosts": {
+            "type": "array",
+            "title": "Docker Registry Hosts",
+            "description": "Subset of allowedHosts that trigger Docker Registry v2 bearer authentication on HTTP 401.",
+            "items": {
+              "type": "string"
+            },
+            "x-advanced": true
+          },
+          "restrictPaths": {
+            "type": "boolean",
+            "title": "Restrict Paths",
+            "description": "Enforce allowedPaths prefix matching on target URLs and redirects.",
+            "default": false
+          },
+          "allowedPaths": {
+            "type": "array",
+            "title": "Allowed Paths",
+            "description": "Exact URL path prefixes permitted when restrictPaths is enabled.",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "/library"
+            ]
+          },
+          "maxRedirects": {
+            "type": "integer",
+            "title": "Max Redirects",
+            "description": "Maximum number of validated HTTP redirects to follow.",
+            "default": 5,
+            "x-advanced": true,
+            "minimum": 0,
+            "maximum": 10
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "title": "Timeout Ms",
+            "description": "Total request deadline in milliseconds covering auth and redirects.",
+            "default": 30000,
+            "x-advanced": true,
+            "minimum": 10,
+            "maximum": 120000
+          },
+          "maxResponseBytes": {
+            "type": "integer",
+            "title": "Max Response Bytes",
+            "description": "Maximum allowed response size in bytes.",
+            "default": 8388608,
+            "x-advanced": true,
+            "minimum": 1,
+            "maximum": 52428800
+          },
+          "allowPrivateHosts": {
+            "type": "boolean",
+            "title": "Allow Private Hosts",
+            "description": "Explicitly permit loopback, private, and local network host targets.",
+            "default": false,
+            "x-advanced": true
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "integer",
+            "description": "Upstream HTTP status code."
+          },
+          "statusText": {
+            "type": "string",
+            "description": "Standard reason phrase for the HTTP status code."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether the upstream HTTP status code is in the 2xx range."
+          },
+          "headers": {
+            "type": "object",
+            "description": "Filtered response headers excluding sensitive and hop-by-hop headers.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "bodyBase64": {
+            "type": "string",
+            "description": "Byte-exact response body encoded as canonical Base64."
+          },
+          "bodyEncoding": {
+            "type": "string",
+            "enum": [
+              "base64"
+            ],
+            "description": "Encoding used for bodyBase64."
+          },
+          "bodyBytes": {
+            "type": "integer",
+            "description": "Decoded response body byte length."
+          },
+          "isDockerRequest": {
+            "type": "boolean",
+            "description": "Whether the initial target hostname matched dockerRegistryHosts."
+          }
+        }
       }
     }
   }

@@ -70,23 +70,28 @@
               "createPullRequest",
               "getUser",
               "request"
-            ]
+            ],
+            "description": "GitHub API action to perform (repository, issue, pull request, user lookup, or raw request)."
           },
           "owner": {
             "type": "string",
-            "title": "Owner"
+            "title": "Owner",
+            "description": "GitHub repository owner (user or organization login)."
           },
           "repository": {
             "type": "string",
-            "title": "Repository"
+            "title": "Repository",
+            "description": "GitHub repository name."
           },
           "title": {
             "type": "string",
-            "title": "Title"
+            "title": "Title",
+            "description": "Title for creating an issue or pull request."
           },
           "body": {
             "type": "string",
-            "title": "Body"
+            "title": "Body",
+            "description": "Markdown body content for an issue or pull request."
           },
           "labels": {
             "type": "array",
@@ -95,7 +100,8 @@
               "type": "string",
               "title": "Labels",
               "default": "operations"
-            }
+            },
+            "description": "List of label names applied when creating or filtering issues."
           }
         },
         "required": [
@@ -111,7 +117,8 @@
             "default": 30000,
             "x-advanced": true,
             "minimum": 10,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "Per-request HTTP timeout in milliseconds."
           },
           "maxResponseBytes": {
             "type": "integer",
@@ -119,27 +126,112 @@
             "default": 4194304,
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 20971520
+            "maximum": 20971520,
+            "description": "Maximum permitted GitHub API response size in bytes."
           },
           "baseUrl": {
             "type": "string",
             "title": "Base URL",
             "format": "uri",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom GitHub Enterprise API base URL override."
           },
           "token": {
             "type": "string",
             "title": "Token",
             "format": "password",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "GitHub personal access token or installation token (falls back to trusted secrets)."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// custom API URLs."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "GitHub API action results.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Normalized GitHub resource items."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Item count summary.",
+                "additionalProperties": true
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "provider": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

@@ -1,7 +1,14 @@
 {
-  "prompt": "A minimalistic poster of a robotic crane at sunset",
-  "provider": "openai",
-  "model": "dall-e-3",
-  "size": "1024x1024",
-  "apiKey": "sk-xxx"
+  "name": "Generate image via OpenAI",
+  "description": "Generates an image with DALL-E 3. Provide OPENAI_API_KEY via Runtime secrets or trusted options.apiKey.",
+  "input": {
+    "prompt": "A minimalistic poster of a robotic crane at sunset",
+    "provider": "openai",
+    "model": "dall-e-3",
+    "size": "1024x1024"
+  },
+  "options": {
+    "provider": "openai",
+    "timeoutMs": 30000
+  }
 }

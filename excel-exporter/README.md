@@ -40,13 +40,35 @@ Optional:
 {
   "success": true,
   "data": {
-    "items": [{"name": "Alice", "team": "Research", "score": 92}],
+    "items": [
+      {
+        "index": 0,
+        "id": "reports/quarterly-scorecard.csv",
+        "data": {
+          "format": "csv",
+          "filename": "reports/quarterly-scorecard.csv",
+          "sheetName": "Q4 Metrics",
+          "headers": ["name", "team", "score"],
+          "rows": [{"name": "Alice", "team": "Research", "score": 92}],
+          "csv": "name,team,score\nAlice,Research,92"
+        },
+        "metadata": {
+          "rowCount": 1,
+          "columnCount": 3,
+          "dataType": "object_array"
+        }
+      }
+    ],
     "summary": {
+      "total": 1,
+      "success_count": 1,
+      "failure_count": 0,
       "format": "csv",
       "filename": "reports/quarterly-scorecard.csv",
       "sheetName": "Q4 Metrics",
       "rowCount": 1,
-      "columnCount": 3
+      "columnCount": 3,
+      "csv": "name,team,score\nAlice,Research,92"
     },
     "csv": "name,team,score\nAlice,Research,92"
   }

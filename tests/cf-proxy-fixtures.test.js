@@ -50,9 +50,8 @@ test('cf-proxy preserves binary response bytes as base64', async t => {
   t.after(() => server.close());
 
   const result = await execute({
-    url: `${server.url}/artifact.bin`,
-    config: fixtureConfig()
-  });
+    url: `${server.url}/artifact.bin`
+  }, fixtureConfig());
 
   assert.equal(result.success, true);
   assert.equal(result.data.bodyEncoding, 'base64');
@@ -70,9 +69,8 @@ test('cf-proxy requires explicit private-host access', async t => {
   t.after(() => server.close());
 
   const result = await execute({
-    url: `${server.url}/private`,
-    config: { allowedHosts: ['127.0.0.1'] }
-  });
+    url: `${server.url}/private`
+  }, { allowedHosts: ['127.0.0.1'] });
 
   assert.equal(result.success, false);
   assert.match(result.error.message, /private|local/i);
@@ -93,9 +91,8 @@ test('cf-proxy revalidates redirect hosts before contacting them', async t => {
   t.after(() => Promise.all([source.close(), target.close()]));
 
   const result = await execute({
-    url: `${source.url}/start`,
-    config: fixtureConfig({ allowedHosts: ['127.0.0.1'] })
-  });
+    url: `${source.url}/start`
+  }, fixtureConfig({ allowedHosts: ['127.0.0.1'] }));
 
   assert.equal(result.success, false);
   assert.equal(redirectedRequests, 0);
@@ -122,9 +119,8 @@ test('cf-proxy removes credentials before an allowed cross-origin redirect', asy
       Cookie: 'session=redirect-cookie',
       'Proxy-Authorization': 'Basic proxy-secret',
       'X-Trace-Id': 'trace-1'
-    },
-    config: fixtureConfig({ allowedHosts: ['127.0.0.1', 'localhost'] })
-  });
+    }
+  }, fixtureConfig({ allowedHosts: ['127.0.0.1', 'localhost'] }));
 
   assert.equal(result.success, true);
   assert.equal(redirectedHeaders['x-trace-id'], 'trace-1');
@@ -152,24 +148,25 @@ test('cf-proxy accepts only the formal read-only input contract without invoking
   cyclicConfig.self = cyclicConfig;
 
   const cases = [
-    accessorInput,
-    customPrototype,
-    { url: 'https://api.github.com', unexpected: true },
-    { url: 'https://api.github.com', config: { max_redirects: 2 } },
-    { url: 'https://api.github.com', config: cyclicConfig },
-    { url: 'https://api.github.com', method: 'POST' },
-    { url: 'https://user:password@api.github.com/private' },
-    { url: 'https://api.github.com/private#secret-fragment' },
-    { url: 'https://api.github.com', headers: { Host: 'attacker.example' } },
-    { url: 'https://api.github.com', headers: { 'X-Test': 'safe\r\nX-Injected: yes' } }
+    [accessorInput, {}],
+    [customPrototype, {}],
+    [{ url: 'https://api.github.com', unexpected: true }, {}],
+    [{ url: 'https://api.github.com', config: { allowPrivateHosts: true } }, {}],
+    [{ url: 'https://api.github.com' }, { max_redirects: 2 }],
+    [{ url: 'https://api.github.com' }, cyclicConfig],
+    [{ url: 'https://api.github.com', method: 'POST' }, {}],
+    [{ url: 'https://user:password@api.github.com/private' }, {}],
+    [{ url: 'https://api.github.com/private#secret-fragment' }, {}],
+    [{ url: 'https://api.github.com', headers: { Host: 'attacker.example' } }, {}],
+    [{ url: 'https://api.github.com', headers: { 'X-Test': 'safe\r\nX-Injected: yes' } }, {}]
   ];
 
   const symbolInput = { url: 'https://api.github.com' };
   symbolInput[Symbol('secret')] = 'hidden';
-  cases.push(symbolInput);
+  cases.push([symbolInput, {}]);
 
-  for (const input of cases) {
-    const result = await execute(input);
+  for (const [input, options] of cases) {
+    const result = await execute(input, options);
     assertSafeFailure(result, 'CF_PROXY_VALIDATION');
     assert.doesNotMatch(JSON.stringify(result), /password|secret-fragment|attacker\.example|X-Injected|hidden/);
   }
@@ -188,14 +185,12 @@ test('cf-proxy enforces GET and HEAD wire behavior', async t => {
 
   const getResult = await execute({
     url: `${server.url}/get`,
-    method: 'GET',
-    config: fixtureConfig()
-  });
+    method: 'GET'
+  }, fixtureConfig());
   const headResult = await execute({
     url: `${server.url}/head`,
-    method: 'HEAD',
-    config: fixtureConfig()
-  });
+    method: 'HEAD'
+  }, fixtureConfig());
 
   assert.equal(getResult.success, true);
   assert.equal(getResult.data.bodyBase64, Buffer.from([1, 2, 3]).toString('base64'));
@@ -219,13 +214,11 @@ test('cf-proxy enforces timeout and response-size limits with stable safe errors
   t.after(() => Promise.all([oversized.close(), slow.close()]));
 
   const sizeResult = await execute({
-    url: `${oversized.url}/large?token=response-secret`,
-    config: fixtureConfig({ maxResponseBytes: 32 })
-  });
+    url: `${oversized.url}/large?token=response-secret`
+  }, fixtureConfig({ maxResponseBytes: 32 }));
   const timeoutResult = await execute({
-    url: `${slow.url}/slow?token=timeout-secret`,
-    config: fixtureConfig({ timeoutMs: 25 })
-  });
+    url: `${slow.url}/slow?token=timeout-secret`
+  }, fixtureConfig({ timeoutMs: 25 }));
 
   assertSafeFailure(sizeResult, 'CF_PROXY_RESPONSE_TOO_LARGE');
   assertSafeFailure(timeoutResult, 'CF_PROXY_TIMEOUT');
@@ -260,9 +253,8 @@ for (const status of [301, 302, 303, 307, 308]) {
         Authorization: 'Bearer same-origin-secret',
         Cookie: 'session=same-origin-cookie',
         'X-Trace-Id': 'trace-same-origin'
-      },
-      config: fixtureConfig()
-    });
+      }
+    }, fixtureConfig());
 
     assert.equal(result.success, true);
     assert.deepEqual(requests, [
@@ -299,13 +291,11 @@ test('cf-proxy rejects redirects without locations and redirect loops without ex
   t.after(() => server.close());
 
   const missing = await execute({
-    url: `${server.url}/missing`,
-    config: fixtureConfig()
-  });
+    url: `${server.url}/missing`
+  }, fixtureConfig());
   const loop = await execute({
-    url: `${server.url}/loop?token=initial-secret`,
-    config: fixtureConfig({ maxRedirects: 2 })
-  });
+    url: `${server.url}/loop?token=initial-secret`
+  }, fixtureConfig({ maxRedirects: 2 }));
 
   assertSafeFailure(missing, 'CF_PROXY_REDIRECT');
   assertSafeFailure(loop, 'CF_PROXY_REDIRECT');
@@ -349,12 +339,11 @@ test('cf-proxy performs constrained Docker bearer authentication and confines th
       Authorization: 'Bearer caller-token-secret',
       Cookie: 'registry-cookie-secret',
       'X-Trace-Id': 'registry-trace'
-    },
-    config: fixtureConfig({
-      dockerRegistryHosts: ['127.0.0.1'],
-      allowedAuthHosts: ['127.0.0.1']
-    })
-  });
+    }
+  }, fixtureConfig({
+    dockerRegistryHosts: ['127.0.0.1'],
+    allowedAuthHosts: ['127.0.0.1']
+  }));
 
   assert.equal(result.success, true);
   assert.equal(registryRequests, 2);
@@ -382,12 +371,11 @@ test('cf-proxy rejects unapproved Docker token realms before contact', async t =
   t.after(() => Promise.all([registry.close(), tokenServer.close()]));
 
   const result = await execute({
-    url: `${registry.url}/v2/demo/manifests/latest`,
-    config: fixtureConfig({
-      dockerRegistryHosts: ['127.0.0.1'],
-      allowedAuthHosts: ['127.0.0.1']
-    })
-  });
+    url: `${registry.url}/v2/demo/manifests/latest`
+  }, fixtureConfig({
+    dockerRegistryHosts: ['127.0.0.1'],
+    allowedAuthHosts: ['127.0.0.1']
+  }));
 
   assertSafeFailure(result, 'CF_PROXY_AUTH');
   assert.equal(tokenRequests, 0);
@@ -438,11 +426,10 @@ test('cf-proxy requires the Runtime transport to return bounded base64 bytes', a
 
   try {
     const success = await execute({
-      url: 'https://api.github.com/runtime-binary',
-      config: {
-        timeoutMs: 500,
-        maxResponseBytes: 64
-      }
+      url: 'https://api.github.com/runtime-binary'
+    }, {
+      timeoutMs: 500,
+      maxResponseBytes: 64
     });
     assert.equal(success.success, true);
     assert.equal(success.data.bodyBase64, Buffer.from([0x00, 0xff, 0x41]).toString('base64'));
@@ -461,4 +448,40 @@ test('cf-proxy requires the Runtime transport to return bounded base64 bytes', a
       globalThis.Deno = originalDeno;
     }
   }
+});
+
+test('cf-proxy permits public fc/fd/fe domains while blocking hardened private/local hosts', async t => {
+  const originalFetch = global.fetch;
+  const fetched = [];
+  global.fetch = async url => {
+    fetched.push(String(url));
+    return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } });
+  };
+  t.after(() => { global.fetch = originalFetch; });
+
+  for (const host of ['fcm.googleapis.com', 'fedora.org', 'fe8.example.com']) {
+    const res = await execute(
+      { url: `https://${host}/health` },
+      { allowedHosts: [host], allowPrivateHosts: false }
+    );
+    assert.equal(res.success, true, `Expected public host ${host} to be allowed`);
+  }
+  assert.equal(fetched.length, 3);
+
+  for (const [host, url] of [
+    ['localhost.', 'https://localhost./secret'],
+    ['100.64.0.1', 'https://100.64.0.1/secret'],
+    ['svc.internal', 'https://svc.internal/secret'],
+    ['box.localdomain', 'https://box.localdomain/secret'],
+    ['[::ffff:127.0.0.1]', 'https://[::ffff:127.0.0.1]/secret'],
+    ['[fe80::1]', 'https://[fe80::1]/secret'],
+    ['[fc00::1]', 'https://[fc00::1]/secret']
+  ]) {
+    const res = await execute(
+      { url },
+      { allowedHosts: [host], allowPrivateHosts: false }
+    );
+    assertSafeFailure(res, 'CF_PROXY_DENIED');
+  }
+  assert.equal(fetched.length, 3);
 });

@@ -77,25 +77,29 @@
           "text": {
             "type": "string",
             "title": "Text",
-            "format": "textarea"
+            "format": "textarea",
+            "description": "YAML or JSON text string to convert."
           },
           "yaml": {
             "type": "string",
             "title": "YAML",
             "format": "textarea",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit YAML string input for yaml-to-json conversion."
           },
           "data": {
             "type": "object",
             "title": "Data",
             "additionalProperties": true,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Structured JSON object or array for json-to-yaml conversion."
           },
           "json": {
             "type": "object",
             "title": "JSON",
             "additionalProperties": true,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Alias for data containing JSON input."
           }
         }
       },
@@ -110,16 +114,53 @@
               "yaml-to-json",
               "json-to-yaml"
             ],
-            "default": "auto"
+            "default": "auto",
+            "description": "Conversion direction: auto-detect, yaml-to-json, or json-to-yaml."
           },
           "indent": {
             "type": "integer",
             "title": "Indent",
             "default": 2,
             "minimum": 1,
-            "maximum": 16
+            "maximum": 16,
+            "description": "Spaces per indentation level when serializing YAML (1 to 16)."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether YAML/JSON conversion succeeded."
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "yaml-to-json",
+              "json-to-yaml"
+            ],
+            "description": "Resolved conversion direction."
+          },
+          "result": {
+            "description": "Parsed JSON value (yaml-to-json) or serialized YAML string (json-to-yaml)."
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object on failure."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata.",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

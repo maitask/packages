@@ -79,7 +79,8 @@
                 },
                 "x-advanced": true
               }
-            }
+            },
+            "description": "Trusted analysis configuration overrides (language, profile, depth, focus)."
           },
           "selection": {
             "type": "object",
@@ -102,7 +103,8 @@
                 "title": "Minimum comments",
                 "x-advanced": true
               }
-            }
+            },
+            "description": "Trusted selection limits and minimum score/comment thresholds."
           },
           "ai": {
             "type": "object",
@@ -169,7 +171,8 @@
                 "maximum": 12000,
                 "default": 1800
               }
-            }
+            },
+            "description": "Trusted AI provider credentials, endpoint, model, timeout, and retry settings."
           },
           "output": {
             "type": "object",
@@ -196,18 +199,30 @@
                 "maximum": 30000,
                 "default": 3500
               }
-            }
+            },
+            "description": "Trusted output format preset, length cap, and citation settings."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback hosts."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// endpoints."
+          },
+          "maxItemsFetched": {
+            "type": "integer",
+            "title": "Max Items Fetched",
+            "description": "Maximum total Hacker News item API fetches permitted during source collection.",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 500,
             "x-advanced": true
           }
         }
@@ -264,7 +279,8 @@
                 }
               },
               "additionalProperties": true
-            }
+            },
+            "description": "Pre-collected story/item records to rank and synthesize without external crawling."
           },
           "sources": {
             "type": "array",
@@ -318,10 +334,19 @@
                   "type": "string",
                   "title": "API Base URL",
                   "format": "uri"
+                },
+                "maxItemsFetched": {
+                  "type": "integer",
+                  "title": "Max Items Fetched",
+                  "description": "Hard upper bound on total items fetched for this Hacker News source.",
+                  "minimum": 1,
+                  "maximum": 2000,
+                  "default": 500
                 }
               },
               "additionalProperties": true
-            }
+            },
+            "description": "Source feed definitions (for example, Hacker News story feeds or inline items)."
           },
           "selection": {
             "type": "object",
@@ -380,7 +405,8 @@
                 "default": "signal"
               }
             },
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Filtering, deduplication, and ranking rules for selecting briefing items."
           },
           "analysis": {
             "type": "object",
@@ -437,7 +463,8 @@
                 "default": "operator"
               }
             },
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Editorial profile, target language, depth, and focus topics."
           },
           "dedupe": {
             "type": "object",
@@ -471,7 +498,8 @@
                 "default": 500
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Cross-run deduplication window and previously seen item state."
           },
           "ai": {
             "type": "object",
@@ -539,7 +567,8 @@
                 "default": true
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Non-secret AI formatting preferences (credentials and endpoints come from trusted options/context)."
           },
           "output": {
             "type": "object",
@@ -576,9 +605,105 @@
                 "default": false
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Delivery format, product preset, character cap, and source-link toggles."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Source citations referenced by the briefing."
+          },
+          "data": {
+            "type": "object",
+            "description": "Synthesized intelligence briefing, channel message, and deduplication state.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Selected and analyzed briefing stories."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Collection and synthesis metrics.",
+                "additionalProperties": true
+              },
+              "briefing": {
+                "type": "object",
+                "description": "Structured briefing title, summary, sections, and signals.",
+                "additionalProperties": true
+              },
+              "message": {
+                "type": "string",
+                "description": "Channel-ready briefing text with source links."
+              },
+              "nextDedupeState": {
+                "type": "object",
+                "description": "Updated seen-item state to pass into the next scheduled run.",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     },
     "locales": {

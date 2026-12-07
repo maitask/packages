@@ -56,7 +56,8 @@
           "model": {
             "type": "string",
             "title": "Model",
-            "default": "gpt-5"
+            "default": "gpt-5",
+            "description": "OpenAI model identifier (automatically adapts max_completion_tokens for gpt-5/o1/o3/o4 reasoning models)."
           },
           "messages": {
             "type": "array",
@@ -80,7 +81,8 @@
                   "title": "Content"
                 }
               }
-            }
+            },
+            "description": "Conversation messages array with role and content fields."
           },
           "temperature": {
             "type": "number",
@@ -88,20 +90,23 @@
             "default": 0.7,
             "x-advanced": true,
             "minimum": 0,
-            "maximum": 2
+            "maximum": 2,
+            "description": "Sampling temperature between 0 and 2 (omitted unless explicitly set on reasoning models)."
           },
           "maxTokens": {
             "type": "integer",
             "title": "Max Tokens",
             "default": 1000,
             "x-advanced": true,
-            "minimum": 1
+            "minimum": 1,
+            "description": "Maximum completion tokens to generate."
           },
           "stream": {
             "type": "boolean",
             "title": "Stream",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Stream SSE chunks with stream_options.include_usage enabled for accurate token accounting."
           }
         }
       },
@@ -111,25 +116,29 @@
           "apiKey": {
             "type": "string",
             "title": "Api Key",
-            "format": "password"
+            "format": "password",
+            "description": "OpenAI API key (falls back to OPENAI_API_KEY in runtime secrets/env)."
           },
           "baseUrl": {
             "type": "string",
             "title": "Base URL",
             "format": "uri",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom OpenAI-compatible API base URL override."
           },
           "allowPrivateHosts": {
             "type": "boolean",
             "title": "Allow Private Hosts",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing requests to private or loopback endpoints."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure HTTP",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// custom endpoints."
           },
           "timeoutMs": {
             "type": "integer",
@@ -137,7 +146,8 @@
             "minimum": 1000,
             "maximum": 300000,
             "default": 60000,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Total request timeout in milliseconds."
           },
           "retries": {
             "type": "integer",
@@ -145,9 +155,93 @@
             "minimum": 0,
             "maximum": 5,
             "default": 2,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Maximum retry attempts on transient 408/429/5xx or network failures."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Normalized OpenAI chat completion response.",
+            "properties": {
+              "text": {
+                "type": "string",
+                "description": "Generated assistant text."
+              },
+              "model": {
+                "type": "string",
+                "description": "Model identifier returned by OpenAI."
+              },
+              "usage": {
+                "type": "object",
+                "description": "Token usage breakdown (including streamed usage).",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "provider": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "usage": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   },

@@ -140,83 +140,234 @@ function ensureJson(input) {
     return input;
 }
 
+const MAX_YAML_DEPTH = 128;
+
 /**
  * Convert YAML to JSON
  */
 function yamlToJson(yaml) {
-    const lines = yaml.split('\n');
-    const result = parseYamlLines(lines, 0, -1);
+    const lines = String(yaml).replace(/\r\n?/g, '\n').split('\n');
+    const result = parseYamlLines(lines, 0, -1, 0);
     return result.value;
+}
+
+function stripYamlInlineComment(line) {
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote) {
+            if (quote === '"' && ch === '\\') {
+                i++;
+                continue;
+            }
+            if (quote === "'" && ch === "'" && line[i + 1] === "'") {
+                i++;
+                continue;
+            }
+            if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '#' && (i === 0 || line[i - 1] === ' ' || line[i - 1] === '\t')) {
+            return line.slice(0, i);
+        }
+    }
+    return line;
+}
+
+function findYamlMappingColon(text) {
+    let quote = null;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) {
+            if (quote === '"' && ch === '\\') {
+                i++;
+                continue;
+            }
+            if (quote === "'" && ch === "'" && text[i + 1] === "'") {
+                i++;
+                continue;
+            }
+            if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === ':' && (i === text.length - 1 || text[i + 1] === ' ' || text[i + 1] === '\t')) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function parseYamlKey(rawKey) {
+    const trimmed = rawKey.trim();
+    let key = trimmed;
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        key = unescapeDoubleQuoted(trimmed.slice(1, -1));
+    } else if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+        key = trimmed.slice(1, -1).replace(/''/g, "'");
+    }
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`Unsafe YAML mapping key: ${key}`);
+    }
+    return key;
+}
+
+function peekNextSignificantLine(lines, startIndex) {
+    let i = startIndex;
+    while (i < lines.length) {
+        const cleaned = stripYamlInlineComment(lines[i]);
+        const trimmed = cleaned.trim();
+        if (trimmed) {
+            return { index: i, indent: cleaned.search(/\S/), trimmed };
+        }
+        i++;
+    }
+    return null;
 }
 
 /**
  * Parse YAML lines recursively
  */
-function parseYamlLines(lines, start, parentIndent) {
+function parseYamlLines(lines, start, parentIndent, depth = 0) {
+    if (depth > MAX_YAML_DEPTH) {
+        throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+    }
+
     let i = start;
     let current = null;
-    let currentKey = null;
-    let isArray = false;
 
     while (i < lines.length) {
-        const line = lines[i];
-        const trimmed = line.trim();
+        const rawLine = lines[i];
+        const cleaned = stripYamlInlineComment(rawLine);
+        const trimmed = cleaned.trim();
 
-        if (!trimmed || trimmed.startsWith('#')) {
+        if (!trimmed) {
             i++;
             continue;
         }
 
-        const indent = line.search(/\S/);
+        const indent = cleaned.search(/\S/);
 
         if (indent <= parentIndent && parentIndent >= 0) {
             break;
         }
 
-        if (trimmed.startsWith('- ')) {
+        if (trimmed === '-' || trimmed.startsWith('- ')) {
             if (!current) {
                 current = [];
-                isArray = true;
             }
 
-            const value = trimmed.slice(2);
-            const parsed = parseValue(value);
-
-            if (parsed.type === 'object' || value.endsWith(':')) {
-                const nested = parseYamlLines(lines, i + 1, indent);
+            if (trimmed === '-') {
+                const nested = parseYamlLines(lines, i + 1, indent, depth + 1);
                 current.push(nested.value);
                 i = nested.nextLine;
-            } else {
-                current.push(parsed.value);
-                i++;
-            }
-        } else if (trimmed.includes(':')) {
-            if (!current) {
-                current = {};
+                continue;
             }
 
-            const colonIndex = trimmed.indexOf(':');
-            const key = trimmed.slice(0, colonIndex).trim();
-            const value = trimmed.slice(colonIndex + 1).trim();
-            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-                throw new Error(`Unsafe YAML mapping key: ${key}`);
-            }
+            const itemRest = trimmed.slice(2).trim();
+            const colonIndex = findYamlMappingColon(itemRest);
 
-            if (!value || value === '') {
-                const nested = parseYamlLines(lines, i + 1, indent);
-                Object.defineProperty(current, key, { value: nested.value, enumerable: true, writable: true, configurable: true });
-                i = nested.nextLine;
+            if (colonIndex > 0) {
+                const itemObj = {};
+                const key = parseYamlKey(itemRest.slice(0, colonIndex));
+                const rawVal = itemRest.slice(colonIndex + 1).trim();
+                const keyIndent = cleaned.indexOf('-', indent) + 2;
+
+                if (!rawVal) {
+                    const nested = parseYamlLines(lines, i + 1, keyIndent, depth + 1);
+                    Object.defineProperty(itemObj, key, { value: nested.value, enumerable: true, writable: true, configurable: true });
+                    i = nested.nextLine;
+                } else {
+                    const parsedVal = parseValue(rawVal);
+                    Object.defineProperty(itemObj, key, { value: parsedVal.value, enumerable: true, writable: true, configurable: true });
+                    i++;
+                }
+
+                const nextSig = peekNextSignificantLine(lines, i);
+                if (nextSig && nextSig.indent > indent && !nextSig.trimmed.startsWith('- ') && nextSig.trimmed !== '-') {
+                    const siblings = parseYamlLines(lines, nextSig.index, indent, depth + 1);
+                    if (siblings.value && typeof siblings.value === 'object' && !Array.isArray(siblings.value)) {
+                        for (const siblingKey of Object.keys(siblings.value)) {
+                            Object.defineProperty(itemObj, siblingKey, {
+                                value: siblings.value[siblingKey],
+                                enumerable: true,
+                                writable: true,
+                                configurable: true
+                            });
+                        }
+                    }
+                    i = siblings.nextLine;
+                }
+
+                current.push(itemObj);
             } else {
-                const parsed = parseValue(value);
-                Object.defineProperty(current, key, { value: parsed.value, enumerable: true, writable: true, configurable: true });
-                i++;
+                const parsed = parseValue(itemRest);
+                if (parsed.type === 'object') {
+                    const nested = parseYamlLines(lines, i + 1, indent, depth + 1);
+                    current.push(nested.value);
+                    i = nested.nextLine;
+                } else {
+                    current.push(parsed.value);
+                    i++;
+                }
             }
         } else {
-            i++;
+            const colonIndex = findYamlMappingColon(trimmed);
+            if (colonIndex > 0) {
+                if (!current) {
+                    current = {};
+                }
+
+                const key = parseYamlKey(trimmed.slice(0, colonIndex));
+                const value = trimmed.slice(colonIndex + 1).trim();
+
+                if (!value) {
+                    const nested = parseYamlLines(lines, i + 1, indent, depth + 1);
+                    Object.defineProperty(current, key, { value: nested.value, enumerable: true, writable: true, configurable: true });
+                    i = nested.nextLine;
+                } else {
+                    const parsed = parseValue(value);
+                    Object.defineProperty(current, key, { value: parsed.value, enumerable: true, writable: true, configurable: true });
+                    i++;
+                }
+            } else {
+                i++;
+            }
         }
     }
 
     return { value: current, nextLine: i };
+}
+
+function unescapeDoubleQuoted(str) {
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+        if (str[i] === '\\' && i + 1 < str.length) {
+            const next = str[++i];
+            switch (next) {
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                default: out += '\\' + next; break;
+            }
+        } else {
+            out += str[i];
+        }
+    }
+    return out;
 }
 
 /**
@@ -237,20 +388,28 @@ function parseValue(value) {
         return { type: 'boolean', value: false };
     }
 
+    if (trimmed === '[]') {
+        return { type: 'array', value: [] };
+    }
+
+    if (trimmed === '{}') {
+        return { type: 'empty-object', value: {} };
+    }
+
     if (/^-?\d+$/.test(trimmed)) {
-        return { type: 'number', value: parseInt(trimmed) };
+        return { type: 'number', value: parseInt(trimmed, 10) };
     }
 
     if (/^-?\d*\.\d+$/.test(trimmed)) {
         return { type: 'number', value: parseFloat(trimmed) };
     }
 
-    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-        return { type: 'string', value: trimmed.slice(1, -1) };
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        return { type: 'string', value: unescapeDoubleQuoted(trimmed.slice(1, -1)) };
     }
 
-    if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
-        return { type: 'string', value: trimmed.slice(1, -1) };
+    if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+        return { type: 'string', value: trimmed.slice(1, -1).replace(/''/g, "'") };
     }
 
     if (trimmed === '') {
@@ -267,10 +426,20 @@ function jsonToYaml(data, indent = 2) {
     return serializeYaml(data, 0, indent, new WeakSet());
 }
 
+function formatYamlKey(key) {
+    if (key === '' || needsQuoting(key)) {
+        return `"${escapeString(key)}"`;
+    }
+    return key;
+}
+
 /**
  * Serialize data to YAML format
  */
 function serializeYaml(data, level, indent, seen = new WeakSet()) {
+    if (level > MAX_YAML_DEPTH) {
+        throw new Error(`YAML serialization exceeds maximum depth (${MAX_YAML_DEPTH})`);
+    }
     const space = ' '.repeat(level * indent);
 
     if (data === null || data === undefined) {
@@ -286,7 +455,7 @@ function serializeYaml(data, level, indent, seen = new WeakSet()) {
     }
 
     if (typeof data === 'string') {
-        if (needsQuoting(data)) {
+        if (data === '' || needsQuoting(data)) {
             return `"${escapeString(data)}"`;
         }
         return data;
@@ -308,9 +477,9 @@ function serializeYaml(data, level, indent, seen = new WeakSet()) {
             const items = data.map(item => {
                 const value = serializeYaml(item, level + 1, indent, seen);
                 if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
-                    const lines = value.split('\n');
-                    const first = lines[0];
-                    const rest = lines.slice(1).join('\n');
+                    const itemLines = value.split('\n');
+                    const first = itemLines[0].trimStart();
+                    const rest = itemLines.slice(1).join('\n');
                     return rest ? `${space}- ${first}\n${rest}` : `${space}- ${first}`;
                 }
                 return `${space}- ${value}`;
@@ -327,18 +496,19 @@ function serializeYaml(data, level, indent, seen = new WeakSet()) {
             }
 
             const pairs = keys.map(key => {
+                const formattedKey = formatYamlKey(key);
                 const value = data[key];
                 const serialized = serializeYaml(value, level + 1, indent, seen);
 
                 if (typeof value === 'object' && value !== null) {
                     if (Array.isArray(value) && value.length > 0) {
-                        return `${space}${key}:\n${serialized}`;
+                        return `${space}${formattedKey}:\n${serialized}`;
                     } else if (!Array.isArray(value) && Object.keys(value).length > 0) {
-                        return `${space}${key}:\n${serialized}`;
+                        return `${space}${formattedKey}:\n${serialized}`;
                     }
                 }
 
-                return `${space}${key}: ${serialized}`;
+                return `${space}${formattedKey}: ${serialized}`;
             });
 
             return pairs.join('\n');
@@ -356,6 +526,10 @@ function serializeYaml(data, level, indent, seen = new WeakSet()) {
  * Check if string needs quoting
  */
 function needsQuoting(str) {
+    if (str === '') {
+        return true;
+    }
+
     if (/^(true|false|null|~)$/i.test(str)) {
         return true;
     }
@@ -364,11 +538,11 @@ function needsQuoting(str) {
         return true;
     }
 
-    if (/[:#\[\]{}|>*&!%@`]/.test(str)) {
+    if (/[:#\[\]{}|>*&!%@`"'\\\n\r\t]/.test(str)) {
         return true;
     }
 
-    if (str.startsWith(' ') || str.endsWith(' ')) {
+    if (str === '-' || str.startsWith('- ') || str.startsWith(' ') || str.endsWith(' ')) {
         return true;
     }
 

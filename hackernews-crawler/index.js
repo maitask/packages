@@ -14,6 +14,34 @@
  * @license MIT
  */
 
+const DEFAULT_MAX_ITEMS_FETCHED = 500;
+const MAX_ALLOWED_ITEMS_FETCHED = 2000;
+const STORY_CONCURRENCY = 6;
+const COMMENT_CONCURRENCY = 4;
+const MAX_READ_RETRIES = 2;
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+    var results = new Array(items.length);
+    var workerCount = Math.min(Math.max(1, concurrency), items.length);
+    var nextIndex = 0;
+
+    async function worker() {
+        while (nextIndex < items.length) {
+            var currentIndex = nextIndex;
+            nextIndex += 1;
+            results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+        }
+    }
+
+    var workers = [];
+    for (var w = 0; w < workerCount; w += 1) {
+        workers.push(worker());
+    }
+    await Promise.all(workers);
+    return results;
+}
+
 /**
  * Main execution function for HackerNews crawling
  * @param {Object} input - Crawling configuration
@@ -29,19 +57,21 @@ async function execute(input, options, context) {
             throw new Error('No story identifiers returned from Hacker News API');
         }
 
+        var budget = { fetched: 0, max: config.maxItemsFetched };
         var limitedIds = ids.slice(0, config.limit);
-        var stories = [];
-        for (var i = 0; i < limitedIds.length; i++) {
-            var storyData = await fetchItem(limitedIds[i], config);
+        var fetchedStories = await mapWithConcurrency(limitedIds, STORY_CONCURRENCY, async function (id) {
+            var storyData = await fetchItemWithBudget(id, config, budget);
             if (!storyData || storyData.type !== 'story') {
-                continue;
+                return null;
             }
             var story = normalizeStory(storyData);
             if (config.includeComments && config.commentLimit > 0 && config.commentDepth > 0 && Array.isArray(storyData.kids) && storyData.kids.length > 0) {
-                story.comments = await fetchComments(storyData.kids, config.commentLimit, config.commentDepth, config);
+                story.comments = await fetchComments(storyData.kids, config.commentLimit, config.commentDepth, config, budget);
             }
-            stories.push(story);
-        }
+            return story;
+        });
+
+        var stories = fetchedStories.filter(Boolean);
 
         var metadata = {
             package: '@maitask/hackernews-crawler',
@@ -50,7 +80,9 @@ async function execute(input, options, context) {
             storyType: config.storyType,
             fetchedAt: new Date().toISOString(),
             requested: config.limit,
-            delivered: stories.length
+            delivered: stories.length,
+            itemsFetched: budget.fetched,
+            itemBudgetExhausted: budget.fetched >= budget.max
         };
 
         return {
@@ -136,6 +168,14 @@ function buildConfig(input, options, context) {
     var timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
         ? Math.min(Math.max(Math.trunc(rawTimeout), 1000), 120000)
         : 30000;
+    var rawMaxItems = Number(trusted.maxItemsFetched);
+    var maxItemsFetched = Number.isFinite(rawMaxItems) && rawMaxItems > 0
+        ? Math.min(Math.max(Math.trunc(rawMaxItems), 1), MAX_ALLOWED_ITEMS_FETCHED)
+        : DEFAULT_MAX_ITEMS_FETCHED;
+    var rawRetries = Number(trusted.retries);
+    var retries = Number.isFinite(rawRetries) && rawRetries >= 0
+        ? Math.min(Math.trunc(rawRetries), 5)
+        : MAX_READ_RETRIES;
     var allowPrivateHosts = trusted.allowPrivateHosts === true;
 
     return {
@@ -145,13 +185,15 @@ function buildConfig(input, options, context) {
         includeComments: Boolean(source.includeComments),
         commentLimit: commentLimit,
         commentDepth: commentDepth,
-        timeoutMs: timeoutMs
+        timeoutMs: timeoutMs,
+        maxItemsFetched: maxItemsFetched,
+        retries: retries
     };
 }
 
 async function fetchStoryIds(config) {
     var endpoint = config.apiBaseUrl + '/' + config.storyType + 'stories.json';
-    var response = await requestJson(endpoint, { headers: { Accept: 'application/json' }, timeoutMs: config.timeoutMs });
+    var response = await requestJson(endpoint, { headers: { Accept: 'application/json' }, timeoutMs: config.timeoutMs, retries: config.retries });
     if (!Array.isArray(response)) {
         throw new Error('Unexpected response when fetching story identifiers');
     }
@@ -160,31 +202,43 @@ async function fetchStoryIds(config) {
 
 async function fetchItem(id, config) {
     var endpoint = config.apiBaseUrl + '/item/' + encodeURIComponent(String(id)) + '.json';
-    return await requestJson(endpoint, { headers: { Accept: 'application/json' }, timeoutMs: config.timeoutMs });
+    return await requestJson(endpoint, { headers: { Accept: 'application/json' }, timeoutMs: config.timeoutMs, retries: config.retries });
 }
 
-async function fetchComments(ids, limit, depth, config) {
+async function fetchItemWithBudget(id, config, budget) {
+    if (budget && budget.fetched >= budget.max) {
+        return null;
+    }
+    if (budget) {
+        budget.fetched += 1;
+    }
+    try {
+        return await fetchItem(id, config);
+    } catch (_err) {
+        return null;
+    }
+}
+
+async function fetchComments(ids, limit, depth, config, budget) {
     var effectiveLimit = typeof limit === 'number' && limit >= 0 ? limit : ids.length;
     var commentDepth = typeof depth === 'number' && depth > 0 ? depth : 0;
-    if (effectiveLimit === 0 || commentDepth === 0) {
+    if (effectiveLimit === 0 || commentDepth === 0 || (budget && budget.fetched >= budget.max)) {
         return [];
     }
     var selected = ids.slice(0, effectiveLimit);
-    var comments = [];
-
-    for (var i = 0; i < selected.length; i++) {
-        var rawComment = await fetchItem(selected[i], config);
+    var rawComments = await mapWithConcurrency(selected, COMMENT_CONCURRENCY, async function (id) {
+        var rawComment = await fetchItemWithBudget(id, config, budget);
         if (!rawComment || rawComment.type !== 'comment') {
-            continue;
+            return null;
         }
         var comment = normalizeComment(rawComment);
-        if (commentDepth > 1 && Array.isArray(rawComment.kids) && rawComment.kids.length > 0) {
-            comment.children = await fetchComments(rawComment.kids, limit, commentDepth - 1, config);
+        if (commentDepth > 1 && Array.isArray(rawComment.kids) && rawComment.kids.length > 0 && (!budget || budget.fetched < budget.max)) {
+            comment.children = await fetchComments(rawComment.kids, limit, commentDepth - 1, config, budget);
         }
-        comments.push(comment);
-    }
+        return comment;
+    });
 
-    return comments;
+    return rawComments.filter(Boolean);
 }
 
 function normalizeStory(raw) {
@@ -234,48 +288,78 @@ async function requestJson(url, requestOptions) {
         return parseJson(fallback.body, url);
     }
 
-var MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+    var MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 
     if (typeof fetch === 'function') {
         var timeoutMs = (requestOptions && requestOptions.timeoutMs) || 30000;
+        var retries = requestOptions && typeof requestOptions.retries === 'number' ? requestOptions.retries : MAX_READ_RETRIES;
         var runtimeFetch = usesMaitaskRuntimeFetch();
-        var controller = runtimeFetch ? null : new AbortController();
-        var timer = runtimeFetch ? null : setTimeout(function () { controller.abort(); }, timeoutMs);
-        try {
-            var fetchInit = {
-                method: 'GET',
-                headers: (requestOptions && requestOptions.headers) || { Accept: 'application/json' },
-                redirect: 'manual',
-                timeoutMs: timeoutMs
-            };
-            if (runtimeFetch) {
-                fetchInit.maxResponseBytes = MAX_RESPONSE_BYTES;
-            } else {
-                fetchInit.signal = controller.signal;
-            }
-            var res = await fetch(url, fetchInit);
-            if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
-                if (res.body && typeof res.body.cancel === 'function') {
-                    try { await res.body.cancel(); } catch (_err) {}
-                }
-                throw new Error('Hacker News API redirects are not allowed');
-            }
-            if (!res.ok) {
-                if (res.body && typeof res.body.cancel === 'function') {
-                    try { await res.body.cancel(); } catch (_err) {}
-                }
-                throw new Error('Hacker News API request failed with status ' + res.status);
-            }
-            var rawBody = await readBoundedText(res, MAX_RESPONSE_BYTES);
-            return parseJson(rawBody, url);
-        } catch (err) {
-            if (err && err.name === 'AbortError') {
+        var deadlineAt = Date.now() + timeoutMs;
+
+        for (var attempt = 0; attempt <= retries; attempt += 1) {
+            var remainingMs = deadlineAt - Date.now();
+            if (remainingMs <= 0) {
                 throw new Error('Hacker News API request timed out after ' + timeoutMs + 'ms');
             }
-            throw err;
-        } finally {
-            if (timer !== null) {
-                clearTimeout(timer);
+            var controller = runtimeFetch ? null : new AbortController();
+            var timer = runtimeFetch ? null : setTimeout(function () { controller.abort(); }, remainingMs);
+            try {
+                var fetchInit = {
+                    method: 'GET',
+                    headers: (requestOptions && requestOptions.headers) || { Accept: 'application/json' },
+                    redirect: 'manual',
+                    timeoutMs: remainingMs
+                };
+                if (runtimeFetch) {
+                    fetchInit.maxResponseBytes = MAX_RESPONSE_BYTES;
+                } else {
+                    fetchInit.signal = controller.signal;
+                }
+                var res = await fetch(url, fetchInit);
+                if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+                    if (res.body && typeof res.body.cancel === 'function') {
+                        try { await res.body.cancel(); } catch (_err) {}
+                    }
+                    var redirectErr = new Error('Hacker News API redirects are not allowed');
+                    redirectErr.nonRetryable = true;
+                    throw redirectErr;
+                }
+                if (!res.ok) {
+                    if (res.body && typeof res.body.cancel === 'function') {
+                        try { await res.body.cancel(); } catch (_err) {}
+                    }
+                    if (attempt < retries && RETRYABLE_STATUSES.has(res.status)) {
+                        var waitMs = Math.max(10, Math.round(Math.min(1500, 100 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+                        if (deadlineAt - Date.now() > waitMs) {
+                            await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
+                            continue;
+                        }
+                    }
+                    var statusErr = new Error('Hacker News API request failed with status ' + res.status);
+                    statusErr.nonRetryable = true;
+                    throw statusErr;
+                }
+                var rawBody = await readBoundedText(res, MAX_RESPONSE_BYTES);
+                return parseJson(rawBody, url);
+            } catch (err) {
+                if (err && err.nonRetryable) {
+                    throw err;
+                }
+                if (err && err.name === 'AbortError') {
+                    throw new Error('Hacker News API request timed out after ' + timeoutMs + 'ms');
+                }
+                if (attempt < retries) {
+                    var retryDelay = Math.max(10, Math.round(Math.min(1500, 100 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5)));
+                    if (deadlineAt - Date.now() > retryDelay) {
+                        await new Promise(function (resolve) { setTimeout(resolve, retryDelay); });
+                        continue;
+                    }
+                }
+                throw err;
+            } finally {
+                if (timer !== null) {
+                    clearTimeout(timer);
+                }
             }
         }
     }

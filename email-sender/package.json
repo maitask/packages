@@ -78,7 +78,8 @@
             "enum": [
               "sendgrid",
               "mailgun"
-            ]
+            ],
+            "description": "Transactional email delivery provider (\"sendgrid\" or \"mailgun\")."
           },
           "from": {
             "type": "object",
@@ -92,7 +93,8 @@
                 "type": "string",
                 "title": "Name"
               }
-            }
+            },
+            "description": "Sender address object containing email and optional display name."
           },
           "to": {
             "type": "array",
@@ -110,7 +112,8 @@
                   "title": "Name"
                 }
               }
-            }
+            },
+            "description": "Primary recipient list (at least one recipient with a valid email address)."
           },
           "cc": {
             "type": "array",
@@ -129,7 +132,8 @@
                 }
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Optional carbon-copy recipient list."
           },
           "bcc": {
             "type": "array",
@@ -148,7 +152,8 @@
                 }
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Optional blind carbon-copy recipient list."
           },
           "replyTo": {
             "type": "object",
@@ -163,11 +168,13 @@
                 "title": "Name"
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Optional Reply-To address object."
           },
           "subject": {
             "type": "string",
-            "title": "Subject"
+            "title": "Subject",
+            "description": "Email subject line (required unless using a provider template that supplies one)."
           },
           "content": {
             "type": "object",
@@ -181,7 +188,8 @@
                 "type": "string",
                 "title": "Html"
               }
-            }
+            },
+            "description": "Inline plain-text and/or HTML message bodies."
           },
           "template": {
             "type": "object",
@@ -200,7 +208,8 @@
                 "title": "Variables",
                 "additionalProperties": true
               }
-            }
+            },
+            "description": "Local mustache-style text/html templates rendered with variables."
           },
           "providerTemplate": {
             "type": "object",
@@ -216,7 +225,8 @@
                 "additionalProperties": true
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Provider-hosted template ID and dynamic template variables."
           },
           "attachments": {
             "type": "array",
@@ -250,7 +260,8 @@
                 }
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "File attachments encoded as canonical Base64 with filename and MIME contentType."
           },
           "headers": {
             "type": "object",
@@ -258,7 +269,8 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom safe SMTP/MIME headers to attach to the outbound email."
           },
           "tags": {
             "type": "array",
@@ -266,7 +278,8 @@
             "items": {
               "type": "string",
               "title": "Tag"
-            }
+            },
+            "description": "Provider analytics or categorization tags."
           },
           "metadata": {
             "type": "object",
@@ -274,7 +287,8 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Key-value string metadata attached to the delivery request."
           }
         },
         "required": [
@@ -288,17 +302,20 @@
         "properties": {
           "domain": {
             "type": "string",
-            "title": "Domain"
+            "title": "Domain",
+            "description": "Verified sending domain (required for Mailgun)."
           },
           "baseUrl": {
             "type": "string",
             "title": "Base Url",
             "format": "uri",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom provider API base URL override (HTTPS required unless allowInsecureHttp is set)."
           },
           "apiKeySecret": {
             "type": "string",
-            "title": "Api Key Secret"
+            "title": "Api Key Secret",
+            "description": "Name of the secret key in trusted context.secrets/options.secrets holding the provider API key."
           },
           "timeoutMs": {
             "type": "integer",
@@ -306,7 +323,8 @@
             "default": 30000,
             "x-advanced": true,
             "minimum": 10,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "HTTP request timeout in milliseconds."
           },
           "maxResponseBytes": {
             "type": "integer",
@@ -314,13 +332,15 @@
             "default": 65536,
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 1048576
+            "maximum": 1048576,
+            "description": "Maximum provider response size in bytes."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure Http",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// custom provider URLs."
           },
           "secrets": {
             "type": "object",
@@ -328,9 +348,88 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Trusted secret map used to resolve apiKeySecret when not injected via context.secrets."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "Transactional email delivery receipt.",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "description": "Delivery receipt item containing messageId, provider, and status."
+              },
+              "summary": {
+                "type": "object",
+                "description": "Delivery totals.",
+                "additionalProperties": true
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "provider": {
+                "type": "string"
+              },
+              "contractVersion": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

@@ -115,6 +115,12 @@ async function execute(rawInput, rawOptions = {}, rawContext = {}) {
   }
 }
 
+Object.defineProperty(execute, '_hmacSha256Pure', {
+  value: hmacSha256Pure,
+  enumerable: false,
+  configurable: false,
+  writable: false
+});
 if (typeof module !== 'undefined') module.exports = { execute };
 execute;
 
@@ -1236,18 +1242,173 @@ function resolveCredentials(config) {
   };
 }
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]);
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodeUtf8Bytes(value) {
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(value);
+  }
+  const bytes = [];
+  const text = String(value);
+  for (let i = 0; i < text.length; i += 1) {
+    let code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function sha256Bytes(message) {
+  const len = message.byteLength;
+  const paddedLen = (len + 9 + 63) & ~63;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(message, 0);
+  padded[len] = 0x80;
+
+  const highBits = Math.floor(len / 0x20000000);
+  const lowBits = (len << 3) >>> 0;
+  padded[paddedLen - 8] = (highBits >>> 24) & 0xff;
+  padded[paddedLen - 7] = (highBits >>> 16) & 0xff;
+  padded[paddedLen - 6] = (highBits >>> 8) & 0xff;
+  padded[paddedLen - 5] = highBits & 0xff;
+  padded[paddedLen - 4] = (lowBits >>> 24) & 0xff;
+  padded[paddedLen - 3] = (lowBits >>> 16) & 0xff;
+  padded[paddedLen - 2] = (lowBits >>> 8) & 0xff;
+  padded[paddedLen - 1] = lowBits & 0xff;
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      const idx = offset + (i << 2);
+      w[i] = ((padded[idx] << 24) | (padded[idx + 1] << 16) | (padded[idx + 2] << 8) | padded[idx + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const digest = new Uint8Array(32);
+  const words = [h0, h1, h2, h3, h4, h5, h6, h7];
+  for (let i = 0; i < 8; i += 1) {
+    const word = words[i];
+    digest[i * 4] = (word >>> 24) & 0xff;
+    digest[i * 4 + 1] = (word >>> 16) & 0xff;
+    digest[i * 4 + 2] = (word >>> 8) & 0xff;
+    digest[i * 4 + 3] = word & 0xff;
+  }
+  return digest;
+}
+
+function hmacSha256Pure(keyBytes, messageBytes) {
+  const key = keyBytes.byteLength > 64 ? sha256Bytes(keyBytes) : keyBytes;
+  const inner = new Uint8Array(64 + messageBytes.byteLength);
+  const outer = new Uint8Array(64 + 32);
+  inner.fill(0x36, 0, 64);
+  outer.fill(0x5c, 0, 64);
+  for (let i = 0; i < key.byteLength; i += 1) {
+    inner[i] ^= key[i];
+    outer[i] ^= key[i];
+  }
+  inner.set(messageBytes, 64);
+  outer.set(sha256Bytes(inner), 64);
+  return sha256Bytes(outer);
+}
+
 async function hmacSha256(secret, value, encoding) {
-  if (!globalThis.crypto || !globalThis.crypto.subtle) throw upstreamFailure();
   try {
-    const encoder = new TextEncoder();
-    const key = await globalThis.crypto.subtle.importKey(
-      'raw',
-      encoder.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-    const signature = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, encoder.encode(value)));
+    const keyBytes = encodeUtf8Bytes(secret);
+    const messageBytes = encodeUtf8Bytes(value);
+    let signature;
+    if (globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.importKey === 'function') {
+      const key = await globalThis.crypto.subtle.importKey(
+        'raw',
+        keyBytes,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      signature = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, messageBytes));
+    } else {
+      signature = hmacSha256Pure(keyBytes, messageBytes);
+    }
     return encoding === 'hex' ? bytesToHex(signature) : bytesToBase64(signature);
   } catch {
     throw upstreamFailure();
@@ -2034,10 +2195,25 @@ function bytesToBase64(bytes) {
   if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
   if (typeof btoa === 'function') {
     let binary = '';
-    for (const byte of bytes) binary += String.fromCharCode(byte);
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
     return btoa(binary);
   }
-  throw upstreamFailure();
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out += BASE64_ALPHABET[(triple >>> 18) & 0x3f];
+    out += BASE64_ALPHABET[(triple >>> 12) & 0x3f];
+    out += has1 ? BASE64_ALPHABET[(triple >>> 6) & 0x3f] : '=';
+    out += has2 ? BASE64_ALPHABET[triple & 0x3f] : '=';
+  }
+  return out;
 }
 
 function base64ToBytes(value) {
@@ -2045,25 +2221,44 @@ function base64ToBytes(value) {
   if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(value, 'base64'));
   if (typeof atob === 'function') {
     const binary = atob(value);
-    return Uint8Array.from(binary, character => character.charCodeAt(0));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
   }
   throw upstreamFailure();
 }
 
-function isCanonicalBase64(value) {
-  if (typeof value !== 'string' || value.length % 4 !== 0 ||
-      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    return false;
-  }
-  try { return bytesToBase64Raw(value) === value; } catch { return false; }
+function base64CharValue(code) {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 43) return 62;
+  if (code === 47) return 63;
+  return -1;
 }
 
-function bytesToBase64Raw(value) {
-  if (typeof Buffer !== 'undefined') return Buffer.from(value, 'base64').toString('base64');
-  const binary = atob(value);
-  let rebuilt = '';
-  for (let index = 0; index < binary.length; index += 1) rebuilt += binary[index];
-  return btoa(rebuilt);
+function isCanonicalBase64(value) {
+  if (typeof value !== 'string') return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  let pad = 0;
+  if (value.charCodeAt(len - 1) === 61) {
+    pad = 1;
+    if (value.charCodeAt(len - 2) === 61) pad = 2;
+  }
+  const dataEnd = len - pad;
+  for (let i = 0; i < dataEnd; i += 1) {
+    if (base64CharValue(value.charCodeAt(i)) < 0) return false;
+  }
+  if (pad === 1) {
+    // 1 padding '=' means last 6-bit char must have 2 trailing zero bits
+    if ((base64CharValue(value.charCodeAt(len - 2)) & 0x03) !== 0) return false;
+  } else if (pad === 2) {
+    // 2 padding '==' means 2nd char of last quad must have 4 trailing zero bits
+    if ((base64CharValue(value.charCodeAt(len - 3)) & 0x0f) !== 0) return false;
+  }
+  return true;
 }
 
 function isTraderFailure(value) {

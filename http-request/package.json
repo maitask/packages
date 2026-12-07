@@ -63,7 +63,8 @@
           "url": {
             "type": "string",
             "title": "Url",
-            "format": "uri"
+            "format": "uri",
+            "description": "Target HTTP/HTTPS URL to request."
           },
           "method": {
             "type": "string",
@@ -77,7 +78,8 @@
               "DELETE",
               "OPTIONS"
             ],
-            "default": "GET"
+            "default": "GET",
+            "description": "HTTP request method (GET, HEAD, POST, PUT, PATCH, DELETE, or OPTIONS)."
           },
           "headers": {
             "type": "object",
@@ -85,12 +87,14 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Custom HTTP request headers."
           },
           "query": {
             "type": "object",
             "title": "Query Parameters",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Query-string parameters merged into the request URL."
           },
           "auth": {
             "type": "object",
@@ -126,55 +130,64 @@
                 "title": "Value Secret Name"
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Secret-referenced authentication configuration (bearer, basic, or apiKey)."
           },
           "json": {
             "type": "object",
             "title": "JSON Body",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "JSON payload serialized with application/json Content-Type."
           },
           "text": {
             "type": "string",
             "title": "Text Body",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Plain-text request body."
           },
           "bodyBase64": {
             "type": "string",
             "title": "Base64 Body",
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Canonical Base64-encoded binary request body."
           },
           "form": {
             "type": "object",
             "title": "Form Body",
             "additionalProperties": true,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "URL-encoded form body fields."
           },
           "multipart": {
             "type": "object",
             "title": "Multipart Body",
             "additionalProperties": true,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Multipart form-data payload fields and files."
           },
           "timeoutMs": {
             "type": "integer",
             "title": "Timeout Ms",
             "x-advanced": true,
             "minimum": 10,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "Request timeout in milliseconds (bounded by options.timeoutMs)."
           },
           "maxResponseBytes": {
             "type": "integer",
             "title": "Max Response Bytes",
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 52428800
+            "maximum": 52428800,
+            "description": "Maximum allowed response size in bytes (bounded by options.maxResponseBytes)."
           },
           "maxRedirects": {
             "type": "integer",
             "title": "Max Redirects",
             "x-advanced": true,
             "minimum": 0,
-            "maximum": 10
+            "maximum": 10,
+            "description": "Maximum redirect hops to follow when redirect is \"follow\"."
           },
           "responseType": {
             "type": "string",
@@ -184,7 +197,8 @@
               "text",
               "base64"
             ],
-            "default": "json"
+            "default": "json",
+            "description": "Response decoding mode: json, text, or base64."
           },
           "acceptedStatuses": {
             "type": "array",
@@ -193,7 +207,8 @@
               "type": "integer",
               "title": "Accepted Statuses"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit list of HTTP status codes considered successful."
           },
           "acceptedStatusRange": {
             "type": "object",
@@ -208,7 +223,8 @@
                 "title": "Max"
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Inclusive HTTP status code range ({ min, max }) considered successful."
           },
           "redirect": {
             "type": "string",
@@ -218,7 +234,8 @@
               "manual",
               "error"
             ],
-            "default": "follow"
+            "default": "follow",
+            "description": "Redirect handling policy: follow (revalidated per hop), manual, or error."
           },
           "retry": {
             "type": "object",
@@ -264,7 +281,8 @@
                 "default": true
               }
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Bounded retry configuration for transient status codes and network failures."
           }
         },
         "required": [
@@ -280,7 +298,8 @@
             "default": 30000,
             "x-advanced": true,
             "minimum": 10,
-            "maximum": 120000
+            "maximum": 120000,
+            "description": "Default and upper-bound timeout in milliseconds."
           },
           "maxResponseBytes": {
             "type": "integer",
@@ -288,7 +307,8 @@
             "default": 8388608,
             "x-advanced": true,
             "minimum": 1,
-            "maximum": 52428800
+            "maximum": 52428800,
+            "description": "Default and upper-bound response size cap in bytes."
           },
           "maxRedirects": {
             "type": "integer",
@@ -296,13 +316,15 @@
             "default": 5,
             "x-advanced": true,
             "minimum": 0,
-            "maximum": 10
+            "maximum": 10,
+            "description": "Default and upper-bound redirect hop limit."
           },
           "allowInsecureHttp": {
             "type": "boolean",
             "title": "Allow Insecure Http",
             "default": false,
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Explicit opt-in allowing plain http:// requests."
           },
           "allowedHosts": {
             "type": "array",
@@ -310,7 +332,8 @@
             "items": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Optional hostname allowlist restricting outbound requests."
           },
           "secrets": {
             "type": "object",
@@ -318,9 +341,101 @@
             "additionalProperties": {
               "type": "string"
             },
-            "x-advanced": true
+            "x-advanced": true,
+            "description": "Trusted secret map used to resolve secret-referenced auth credentials."
           }
         }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "description": "Whether package execution succeeded."
+          },
+          "data": {
+            "type": "object",
+            "description": "HTTP response status, headers, and decoded body.",
+            "properties": {
+              "status": {
+                "type": "integer",
+                "description": "Final HTTP status code."
+              },
+              "ok": {
+                "type": "boolean",
+                "description": "Whether the final status matched accepted status criteria."
+              },
+              "url": {
+                "type": "string",
+                "description": "Final resolved URL after any followed redirects."
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Lowercased response headers."
+              },
+              "body": {
+                "description": "Decoded JSON, text, or Base64 response body."
+              }
+            },
+            "additionalProperties": true
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Structured error object when execution fails.",
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable error message."
+              },
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable error code."
+              },
+              "type": {
+                "type": "string",
+                "description": "Error category or class name."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Execution metadata including package identifier, version, and timestamp.",
+            "properties": {
+              "package": {
+                "type": "string",
+                "description": "Package name."
+              },
+              "version": {
+                "type": "string",
+                "description": "Package version."
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 execution timestamp."
+              },
+              "contractVersion": {
+                "type": "string"
+              },
+              "attempts": {
+                "type": "integer"
+              },
+              "redirects": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "success"
+        ]
       }
     }
   }

@@ -508,11 +508,36 @@ function parseResponseBody(bytes, responseType, status) {
   }
   if (responseType === 'text') return text;
   try {
-    const validated = snapshotJson(JSON.parse(text));
-    return JSON.parse(JSON.stringify(validated));
+    return materializePlainJson(JSON.parse(text));
   } catch {
     throw responseParseFailure();
   }
+}
+
+function materializePlainJson(value, depth = 0) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw responseParseFailure();
+    return value;
+  }
+  if (typeof value !== 'object' || depth > 50) throw responseParseFailure();
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = materializePlainJson(value[i], depth + 1);
+    }
+    return out;
+  }
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    const child = materializePlainJson(item, depth + 1);
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, { value: child, enumerable: true, configurable: true, writable: true });
+    } else {
+      out[key] = child;
+    }
+  }
+  return out;
 }
 
 function normalizeRequestHeaders(value) {
@@ -1021,11 +1046,35 @@ function concatenateBytes(chunks, total) {
   return result;
 }
 
+function base64CharValue(code) {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 43) return 62;
+  if (code === 47) return 63;
+  return -1;
+}
+
 function isCanonicalBase64(value) {
-  if (value.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    return false;
+  if (typeof value !== 'string') return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  let pad = 0;
+  if (value.charCodeAt(len - 1) === 61) {
+    pad = 1;
+    if (value.charCodeAt(len - 2) === 61) pad = 2;
   }
-  try { return bytesToBase64(base64ToBytes(value)) === value; } catch { return false; }
+  const dataEnd = len - pad;
+  for (let i = 0; i < dataEnd; i += 1) {
+    if (base64CharValue(value.charCodeAt(i)) < 0) return false;
+  }
+  if (pad === 1) {
+    if ((base64CharValue(value.charCodeAt(len - 2)) & 0x03) !== 0) return false;
+  } else if (pad === 2) {
+    if ((base64CharValue(value.charCodeAt(len - 3)) & 0x0f) !== 0) return false;
+  }
+  return true;
 }
 
 function base64ToBytes(value) {
@@ -1157,21 +1206,89 @@ function ensureTransport() {
   }
 }
 
+function isPrivateOrLocalIpv4(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function parseIpv6Hextets(address) {
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = part => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (!token) return null;
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = token.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (!v4) return null;
+        const octets = v4.slice(1).map(Number);
+        if (octets.some(o => o < 0 || o > 255)) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
 function isPrivateOrLocalHost(hostname) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host.includes(':') && (host === '::' || host === '::1' || host.startsWith('fc') ||
-      host.startsWith('fd') || host.startsWith('fe8') || host.startsWith('fe9') ||
-      host.startsWith('fea') || host.startsWith('feb'))) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === 'local' ||
+    host === 'internal' ||
+    host === 'localdomain' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain')
+  ) {
     return true;
   }
-  if (host.startsWith('::ffff:')) return isPrivateOrLocalHost(host.slice(7));
-  const parts = host.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  return parts[0] === 0 || parts[0] === 10 || parts[0] === 127 ||
-    (parts[0] === 169 && parts[1] === 254) ||
-    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-    (parts[0] === 192 && parts[1] === 168);
+  if (host.includes(':')) {
+    const clean = host.split('%')[0];
+    const hextets = parseIpv6Hextets(clean);
+    if (!hextets) return true;
+    const allZero = hextets.every(part => part === 0);
+    const isLoopback = hextets.slice(0, 7).every(part => part === 0) && hextets[7] === 1;
+    if (allZero || isLoopback) return true;
+    if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    return false;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4) return false;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  const c = Number(ipv4[3]);
+  const d = Number(ipv4[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  return isPrivateOrLocalIpv4(a, b);
 }
 
 function validationFailure() {

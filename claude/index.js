@@ -258,15 +258,20 @@ async function parseClaudeStream(response) {
 async function requestWithRetry(url, init, timeoutMs, retries) {
   let attempt = 0;
   const runtimeFetch = usesMaitaskRuntimeFetch();
+  const deadlineAt = Date.now() + timeoutMs;
   while (true) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
     const controller = runtimeFetch ? null : new AbortController();
-    const timeout = runtimeFetch ? null : setTimeout(() => controller.abort(), timeoutMs);
+    const timeout = runtimeFetch ? null : setTimeout(() => controller.abort(), remainingMs);
 
     try {
       const fetchInit = {
         ...init,
         redirect: 'manual',
-        timeoutMs
+        timeoutMs: remainingMs
       };
       if (runtimeFetch) {
         fetchInit.maxResponseBytes = MAX_RESPONSE_BYTES;
@@ -290,6 +295,9 @@ async function requestWithRetry(url, init, timeoutMs, retries) {
       if (response?.body && typeof response.body.cancel === 'function') {
         try { await response.body.cancel(); } catch {}
       }
+      if (deadlineAt - Date.now() <= waitMs) {
+        throw new Error(`Request timed out after ${timeoutMs}ms`);
+      }
       await sleep(waitMs);
       attempt += 1;
     } catch (error) {
@@ -297,10 +305,14 @@ async function requestWithRetry(url, init, timeoutMs, retries) {
         throw error;
       }
       if (error?.name === 'AbortError') {
-        if (attempt >= retries) {
+        if (attempt >= retries || deadlineAt - Date.now() <= 0) {
           throw new Error(`Request timed out after ${timeoutMs}ms`);
         }
-        await sleep(resolveRetryDelay(attempt));
+        const waitMs = resolveRetryDelay(attempt);
+        if (deadlineAt - Date.now() <= waitMs) {
+          throw new Error(`Request timed out after ${timeoutMs}ms`);
+        }
+        await sleep(waitMs);
         attempt += 1;
         continue;
       }
@@ -309,7 +321,11 @@ async function requestWithRetry(url, init, timeoutMs, retries) {
         throw error;
       }
 
-      await sleep(resolveRetryDelay(attempt));
+      const waitMs = resolveRetryDelay(attempt);
+      if (deadlineAt - Date.now() <= waitMs) {
+        throw new Error(`Request timed out after ${timeoutMs}ms`);
+      }
+      await sleep(waitMs);
       attempt += 1;
     } finally {
       if (timeout !== null) {
@@ -325,10 +341,13 @@ function shouldRetryStatus(status) {
 
 function resolveRetryDelay(attempt, retryAfterHeader) {
   const retryAfterSeconds = Number(retryAfterHeader);
+  let baseMs;
   if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
-    return Math.min(retryAfterSeconds * 1000, 10000);
+    baseMs = Math.min(retryAfterSeconds * 1000, 10000);
+  } else {
+    baseMs = Math.min(500 * Math.pow(2, attempt), 5000);
   }
-  return Math.min(500 * Math.pow(2, attempt), 5000);
+  return Math.max(10, Math.round(baseMs * (0.75 + Math.random() * 0.5)));
 }
 
 async function parseSSE(response, onEvent) {
@@ -345,12 +364,17 @@ async function parseSSE(response, onEvent) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let totalBytes = 0;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
+      totalBytes += value.byteLength ?? value.length ?? 0;
+      if (totalBytes > MAX_RESPONSE_BYTES) {
+        throw new Error(`Claude stream exceeds ${MAX_RESPONSE_BYTES} byte limit`);
+      }
 
       buffer += decoder.decode(value, { stream: true });
       const frames = buffer.split(/\r?\n\r?\n/);
