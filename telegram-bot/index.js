@@ -11,6 +11,8 @@ const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_TIMEOUT_MS = 120000;
 const MAX_PROVIDER_NORMALIZATION_PASSES = 4;
 const MAX_PROVIDER_MESSAGE_LENGTH = 1000;
+const MAX_JSON_DEPTH = 64;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 const RETRIABLE_STATUSES = new Set([408, 425, 429]);
 const INPUT_FIELDS = new Set(['text', 'fileUrl', 'caption']);
 const OPTION_FIELDS = new Set([
@@ -23,7 +25,8 @@ const OPTION_FIELDS = new Set([
     'disableNotification',
     'disableWebPagePreview',
     'replyMarkup',
-    'timeoutMs'
+    'timeoutMs',
+    'allowPrivateHosts'
 ]);
 const PARSE_MODES = new Set(['Markdown', 'MarkdownV2', 'HTML']);
 const CONTROLLED_TELEGRAM_ERRORS = new WeakSet();
@@ -99,13 +102,14 @@ function buildConfig(input, options, context) {
         : normalizeFileUrl(content.fileUrl);
 
     validateOperationalOptions(options);
+    const allowPrivateHosts = options.allowPrivateHosts === true;
     const replyMarkup =
         options.replyMarkup === undefined
             ? undefined
             : cloneReplyMarkup(options.replyMarkup);
 
     return {
-        baseUrl: normalizeBaseUrl(selectBaseUrl(options, context)),
+        baseUrl: normalizeBaseUrl(selectBaseUrl(options, context), allowPrivateHosts),
         botToken,
         chatId,
         messageType,
@@ -150,7 +154,7 @@ function normalizeInput(input) {
     };
 }
 
-function normalizeBaseUrl(value) {
+function normalizeBaseUrl(value, allowPrivateHosts = false) {
     if (typeof value !== 'string' || value.trim().length === 0) {
         throw new TelegramBotError(
             'baseUrl (base URL) must be an absolute HTTP or HTTPS URL'
@@ -179,7 +183,7 @@ function normalizeBaseUrl(value) {
         );
     }
 
-    if (isBlockedTelegramBaseHost(parsed.hostname)) {
+    if (!allowPrivateHosts && isBlockedTelegramBaseHost(parsed.hostname)) {
         throw new TelegramBotError(
             'baseUrl (base URL) host is not permitted'
         );
@@ -201,21 +205,33 @@ function normalizeFileUrl(value) {
     if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.host || parsed.username || parsed.password) {
         throw new TelegramBotError('fileUrl must be a valid HTTP or HTTPS URL without embedded credentials');
     }
-    if (isBlockedHost(parsed.hostname)) {
+    if (isPrivateOrLocalHost(parsed.hostname)) {
         throw new TelegramBotError('fileUrl host is not permitted');
     }
     return parsed.toString();
 }
 
 function isBlockedTelegramBaseHost(hostname) {
-    const normalized = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-    if (normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1') {
+    const raw = String(hostname || '').trim().toLowerCase();
+    if (raw === 'localhost' || raw === '127.0.0.1' || raw === '[::1]' || raw === '::1') {
         return false;
     }
-    return isBlockedHost(normalized);
+    return isPrivateOrLocalHost(raw);
 }
 
-function isBlockedHost(hostname) {
+function isPrivateOrLocalIpv4(a, b) {
+    return (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168)
+    );
+}
+
+function isPrivateOrLocalHost(hostname) {
     const normalized = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (
         !normalized ||
@@ -239,22 +255,22 @@ function isBlockedHost(hostname) {
         if (allZero || isLoopback) return true;
         if ((hextets[0] & 0xffc0) === 0xfe80) return true;
         if ((hextets[0] & 0xfe00) === 0xfc00) return true;
-        if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) return true;
+        if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+            return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+        }
+        if (hextets.slice(0, 6).every(part => part === 0)) {
+            return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+        }
+        if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets.slice(2, 6).every(part => part === 0)) {
+            return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+        }
         return false;
     }
     const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (!ipv4) return false;
     const [, a, b, c, d] = ipv4.map(Number);
     if ([a, b, c, d].some(octet => octet < 0 || octet > 255)) return true;
-    return (
-        a === 10 ||
-        a === 127 ||
-        a === 0 ||
-        (a === 100 && b >= 64 && b <= 127) ||
-        (a === 169 && b === 254) ||
-        (a === 172 && b >= 16 && b <= 31) ||
-        (a === 192 && b === 168)
-    );
+    return isPrivateOrLocalIpv4(a, b);
 }
 
 function parseIpv6Hextets(address) {
@@ -324,6 +340,7 @@ function validateOperationalOptions(options) {
     }
     validateOptionalBoolean(options.disableNotification, 'disableNotification');
     validateOptionalBoolean(options.disableWebPagePreview, 'disableWebPagePreview');
+    validateOptionalBoolean(options.allowPrivateHosts, 'allowPrivateHosts');
 
     if (
         options.replyToMessageId !== undefined &&
@@ -432,7 +449,7 @@ function cloneReplyMarkup(value) {
         if (!isPlainObject(value)) {
             throw invalidReplyMarkupError();
         }
-        return copyJsonData(value, new Set());
+        return copyJsonData(value, new Set(), 0);
     } catch (error) {
         if (isControlledTelegramError(error)) {
             throw error;
@@ -441,7 +458,10 @@ function cloneReplyMarkup(value) {
     }
 }
 
-function copyJsonData(value, ancestors) {
+function copyJsonData(value, ancestors, depth = 0) {
+    if (depth > MAX_JSON_DEPTH) {
+        throw invalidReplyMarkupError();
+    }
     if (value === null || typeof value === 'string' || typeof value === 'boolean') {
         return value;
     }
@@ -461,18 +481,18 @@ function copyJsonData(value, ancestors) {
     ancestors.add(value);
     try {
         if (Array.isArray(value)) {
-            return copyJsonArray(value, ancestors);
+            return copyJsonArray(value, ancestors, depth + 1);
         }
         if (!isPlainObject(value)) {
             throw invalidReplyMarkupError();
         }
-        return copyJsonObject(value, ancestors);
+        return copyJsonObject(value, ancestors, depth + 1);
     } finally {
         ancestors.delete(value);
     }
 }
 
-function copyJsonArray(value, ancestors) {
+function copyJsonArray(value, ancestors, depth) {
     if (Object.getPrototypeOf(value) !== Array.prototype) {
         throw invalidReplyMarkupError();
     }
@@ -498,12 +518,12 @@ function copyJsonArray(value, ancestors) {
         if (descriptor === undefined || !Object.hasOwn(descriptor, 'value')) {
             throw invalidReplyMarkupError();
         }
-        copy.push(copyJsonData(descriptor.value, ancestors));
+        copy.push(copyJsonData(descriptor.value, ancestors, depth));
     }
     return copy;
 }
 
-function copyJsonObject(value, ancestors) {
+function copyJsonObject(value, ancestors, depth) {
     const copy = Object.create(null);
     for (const key of Reflect.ownKeys(value)) {
         if (typeof key !== 'string') {
@@ -513,7 +533,7 @@ function copyJsonObject(value, ancestors) {
         if (descriptor === undefined || !Object.hasOwn(descriptor, 'value')) {
             throw invalidReplyMarkupError();
         }
-        copy[key] = copyJsonData(descriptor.value, ancestors);
+        copy[key] = copyJsonData(descriptor.value, ancestors, depth);
     }
     return copy;
 }
@@ -578,16 +598,31 @@ function buildSuccessData(message) {
 }
 
 async function telegramRequest(url, payload, timeoutMs) {
-    const controller = new AbortController();
+    const runtimeOp = hasRuntimeHttpOp();
+    const controller = runtimeOp ? null : new AbortController();
     let timedOut = false;
-    const timeoutId = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-    }, timeoutMs);
+    const timeoutId = runtimeOp
+        ? null
+        : setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+          }, timeoutMs);
 
     try {
-        const response = await postTelegramJson(url, payload, timeoutMs, controller.signal);
-        const responseText = await readBoundedTelegramText(response, 1024 * 1024);
+        const response = await postTelegramJson(
+            url,
+            payload,
+            timeoutMs,
+            controller ? controller.signal : undefined
+        );
+        if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+            await cancelBodyQuietly(response);
+            throw new TelegramBotError('Telegram request failed', {
+                status: response.status,
+                retriable: true
+            });
+        }
+        const responseText = await readBoundedTelegramText(response, MAX_RESPONSE_BYTES);
         let responseData;
 
         try {
@@ -641,7 +676,9 @@ async function telegramRequest(url, payload, timeoutMs) {
         }
         throw new TelegramBotError('Telegram request failed', { retriable: true });
     } finally {
-        clearTimeout(timeoutId);
+        if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+        }
     }
 }
 
@@ -724,7 +761,7 @@ function sanitizeProviderMessage(message, botToken) {
     }
 
     sanitized = sanitized.replace(
-        /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/gu,
+        /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/gu,
         '[REDACTED_URL]'
     );
     return sanitized
@@ -786,9 +823,77 @@ function hasRuntimeHttpOp() {
     return typeof globalThis.Deno?.core?.ops?.op_http_request === 'function';
 }
 
+async function cancelBodyQuietly(response) {
+    if (response?.body && typeof response.body.cancel === 'function') {
+        try { await response.body.cancel(); } catch {}
+    }
+}
+
+function toUint8Array(value) {
+    if (value instanceof Uint8Array) return value;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new Uint8Array(value);
+}
+
+function bytesToLatin1(bytes) {
+    const chunkSize = 0x8000;
+    const parts = [];
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize)));
+    }
+    return parts.join('');
+}
+
+function utf8ByteLength(text) {
+    if (typeof Buffer !== 'undefined') {
+        return Buffer.byteLength(text, 'utf8');
+    }
+    if (typeof TextEncoder === 'function') {
+        return new TextEncoder().encode(text).byteLength;
+    }
+    return text.length * 3;
+}
+
+function base64CharValue(code) {
+    if (code >= 65 && code <= 90) return code - 65;
+    if (code >= 97 && code <= 122) return code - 71;
+    if (code >= 48 && code <= 57) return code + 4;
+    if (code === 43) return 62;
+    if (code === 47) return 63;
+    return -1;
+}
+
+function isCanonicalBase64(value) {
+    if (typeof value !== 'string') return false;
+    const len = value.length;
+    if (len === 0) return true;
+    if ((len & 3) !== 0) return false;
+    let pad = 0;
+    if (value.charCodeAt(len - 1) === 61) {
+        pad = 1;
+        if (value.charCodeAt(len - 2) === 61) pad = 2;
+    }
+    const dataEnd = len - pad;
+    for (let i = 0; i < dataEnd; i += 1) {
+        if (base64CharValue(value.charCodeAt(i)) < 0) return false;
+    }
+    if (pad === 1) {
+        if ((base64CharValue(value.charCodeAt(len - 2)) & 0x03) !== 0) return false;
+    } else if (pad === 2) {
+        if ((base64CharValue(value.charCodeAt(len - 3)) & 0x0f) !== 0) return false;
+    }
+    return true;
+}
+
 function decodeRuntimeBodyUtf8(raw) {
     if (typeof raw?.body === 'string') return raw.body;
     if (typeof raw?.bodyBase64 !== 'string' || !raw.bodyBase64) return '';
+    if (!isCanonicalBase64(raw.bodyBase64)) {
+        throw new TelegramBotError('Telegram API returned invalid response encoding', { retriable: false });
+    }
+    if (typeof Buffer !== 'undefined') {
+        return Buffer.from(raw.bodyBase64, 'base64').toString('utf8');
+    }
     const binary = atob(raw.bodyBase64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
@@ -800,6 +905,14 @@ function isRuntimeTimeoutError(error) {
 }
 
 async function readBoundedTelegramText(response, maxBytes) {
+    const contentLength = Number(response.headers?.get?.('content-length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await cancelBodyQuietly(response);
+        throw new TelegramBotError('Telegram API response exceeded maximum size limit', {
+            status: response.status,
+            retriable: false
+        });
+    }
     if (response?.body && typeof response.body.getReader === 'function') {
         const reader = response.body.getReader();
         const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
@@ -810,14 +923,15 @@ async function readBoundedTelegramText(response, maxBytes) {
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (!value) continue;
-                if (total + value.byteLength > maxBytes) {
+                const chunk = toUint8Array(value);
+                if (total + chunk.byteLength > maxBytes) {
                     throw new TelegramBotError('Telegram API response exceeded maximum size limit', {
                         status: response.status,
                         retriable: false
                     });
                 }
-                out += decoder ? decoder.decode(value, { stream: true }) : String.fromCharCode(...value);
-                total += value.byteLength;
+                out += decoder ? decoder.decode(chunk, { stream: true }) : bytesToLatin1(chunk);
+                total += chunk.byteLength;
             }
         } finally {
             try { await reader.cancel(); } catch {}
@@ -826,7 +940,7 @@ async function readBoundedTelegramText(response, maxBytes) {
         return out;
     }
     const text = await response.text();
-    if (typeof text === 'string' && text.length > maxBytes) {
+    if (typeof text === 'string' && utf8ByteLength(text) > maxBytes) {
         throw new TelegramBotError('Telegram API response exceeded maximum size limit', {
             status: response.status,
             retriable: false
@@ -847,7 +961,7 @@ async function postTelegramJson(url, payload, timeoutMs, signal) {
                 body,
                 redirect: 'manual',
                 timeoutMs,
-                maxResponseBytes: 1024 * 1024
+                maxResponseBytes: MAX_RESPONSE_BYTES
             });
         } catch (error) {
             if (isRuntimeTimeoutError(error)) {

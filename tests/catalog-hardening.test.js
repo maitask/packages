@@ -1685,3 +1685,573 @@ test('data-validator, diff-generator, yaml, file-transformer, xml, and json-tran
   assert.equal(jtKey.success, true);
   assert.equal(jtKey.data, 'hit');
 });
+
+test('final 11-package audit: audio-processor, graphql-client, image-generator, and stream-publisher hardening', async t => {
+  const originalFetch = global.fetch;
+  t.after(() => {
+    global.fetch = originalFetch;
+  });
+
+  // 1. audio-processor: public fc*/fe* hosts allowed, http blocked unless opted in, GET retries 503 not 404/302, data URI + canonical base64 + bounded TTS/Gemini
+  let audioGetAttempts = 0;
+  global.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith('https://fcm.googleapis.com/retry.mp3')) {
+      audioGetAttempts += 1;
+      if (audioGetAttempts === 1) {
+        return { ok: false, status: 503, headers: new Headers(), text: async () => 'busy' };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'audio/mpeg' }), arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+    }
+    if (u.startsWith('https://fedora.org/missing.mp3')) {
+      audioGetAttempts += 1;
+      return { ok: false, status: 404, headers: new Headers(), text: async () => 'not found' };
+    }
+    if (u.includes('/v1/audio/speech')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(30 * 1024 * 1024) }),
+        arrayBuffer: async () => { throw new Error('unbounded arrayBuffer must not run when content-length exceeds cap'); }
+      };
+    }
+    if (u.includes('generativelanguage.googleapis.com')) {
+      const big = new Uint8Array(2 * 1024 * 1024);
+      let count = 0;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (count >= 4) return { done: true, value: undefined };
+                count += 1;
+                return { done: false, value: big };
+              },
+              async cancel() {}
+            };
+          }
+        }
+      };
+    }
+    return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ text: 'ok' }) };
+  };
+
+  const retryAudio = await executeAudio(
+    { task: 'transcribe', provider: 'whisper', audioUrl: 'https://fcm.googleapis.com/retry.mp3' },
+    { apiKey: 'sk-test', retries: 2 }
+  );
+  assert.equal(retryAudio.success, true);
+  assert.equal(audioGetAttempts, 2);
+
+  audioGetAttempts = 0;
+  const noRetry404 = await executeAudio(
+    { task: 'transcribe', provider: 'whisper', audioUrl: 'https://fedora.org/missing.mp3' },
+    { apiKey: 'sk-test', retries: 2 }
+  );
+  assert.equal(noRetry404.success, false);
+  assert.equal(audioGetAttempts, 1);
+
+  const httpBlocked = await executeAudio(
+    { task: 'transcribe', audioUrl: 'http://fedora.org/clip.mp3', allowInsecureHttp: true },
+    { apiKey: 'sk-test' }
+  );
+  assert.equal(httpBlocked.success, false);
+  assert.match(httpBlocked.error.message, /https/i);
+
+  const nat64Blocked = await executeAudio(
+    { task: 'transcribe', audioUrl: 'https://[64:ff9b::169.254.169.254]/clip.mp3' },
+    { apiKey: 'sk-test' }
+  );
+  assert.equal(nat64Blocked.success, false);
+
+  const badBase64Audio = await executeAudio(
+    { task: 'transcribe', audioData: 'AB==' },
+    { apiKey: 'sk-test' }
+  );
+  assert.equal(badBase64Audio.success, false);
+  assert.match(badBase64Audio.error.message, /Base64/i);
+
+  const dataUriAudio = await executeAudio(
+    { task: 'transcribe', audioData: `data:audio/wav;base64,${Buffer.from('RIFF').toString('base64')}` },
+    { apiKey: 'sk-test' }
+  );
+  assert.equal(dataUriAudio.success, true);
+
+  const oversizedTts = await executeAudio(
+    { task: 'generate', provider: 'openai', text: 'hello' },
+    { apiKey: 'sk-test' }
+  );
+  assert.equal(oversizedTts.success, false);
+  assert.match(oversizedTts.error.message, /25MB/i);
+
+  const oversizedGemini = await executeAudio(
+    { task: 'analyze', provider: 'gemini', audioData: Buffer.from('abc').toString('base64') },
+    { apiKey: 'gem-test' }
+  );
+  assert.equal(oversizedGemini.success, false);
+  assert.match(oversizedGemini.error.message, /byte limit/i);
+
+  // 2. graphql-client: ignores input.timeoutMs, deduplicates headers case-insensitively, blocks hop-by-hop & NAT64, allows fcm/fedora
+  const seenGql = [];
+  global.fetch = async (url, init = {}) => {
+    seenGql.push({ url: String(url), init });
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ data: { ping: true } })
+    };
+  };
+
+  const gqlRes = await executeGraphQL(
+    {
+      url: 'https://fcm.googleapis.com/graphql',
+      query: '{ ping }',
+      timeoutMs: 99999,
+      headers: { authorization: 'Bearer attacker', 'content-type': 'text/plain', 'X-Custom': '1' }
+    },
+    {
+      timeoutMs: 4321,
+      tokenSecret: 'GQL_TOKEN',
+      secrets: { GQL_TOKEN: 'real-gql-secret' }
+    }
+  );
+  assert.equal(gqlRes.success, true);
+  assert.equal(seenGql[0].init.timeoutMs, 4321);
+  assert.equal(seenGql[0].init.headers.Authorization, 'Bearer real-gql-secret');
+  assert.equal(seenGql[0].init.headers.authorization, undefined);
+  assert.equal(seenGql[0].init.headers['Content-Type'], 'application/json');
+  assert.equal(seenGql[0].init.headers['content-type'], undefined);
+
+  const gqlHopByHop = await executeGraphQL({
+    url: 'https://fedora.org/graphql',
+    query: '{ ping }',
+    headers: { Host: 'evil.example' }
+  });
+  assert.equal(gqlHopByHop.success, false);
+
+  const gqlNat64 = await executeGraphQL({
+    url: 'https://[64:ff9b::10.0.0.1]/graphql',
+    query: '{ ping }'
+  });
+  assert.equal(gqlNat64.success, false);
+
+  // 3. image-generator: trusted options.provider & timeoutMs, SSRF-guarded options.baseUrl, seed 0 & dimension clamping
+  const seenImg = [];
+  global.fetch = async (url, init = {}) => {
+    seenImg.push({ url: String(url), init, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ artifacts: [{ base64: 'AAAA', finishReason: 'SUCCESS', seed: 0 }] })
+    };
+  };
+
+  const imgRes = await executeImageGen(
+    { prompt: 'skyline', provider: 'openai', timeoutMs: 99999, width: 999999, height: 10 },
+    { provider: 'stability', apiKey: 'stab-secret', timeoutMs: 5500, baseUrl: 'https://fedora.org/v1/gen' }
+  );
+  assert.equal(imgRes.success, true);
+  assert.equal(imgRes.data.provider, 'stability');
+  assert.equal(seenImg[0].url, 'https://fedora.org/v1/gen');
+  assert.equal(seenImg[0].init.timeoutMs, 5500);
+  assert.equal(seenImg[0].body.width, 4096);
+  assert.equal(seenImg[0].body.height, 64);
+  assert.equal(imgRes.data.images[0].seed, 0);
+
+  const imgBlockedBase = await executeImageGen(
+    { prompt: 'skyline' },
+    { apiKey: 'k', baseUrl: 'https://169.254.169.254/latest' }
+  );
+  assert.equal(imgBlockedBase.success, false);
+
+  // 4. stream-publisher: blocks file:// even with allowInsecureHttp, negative timeoutMs defaults to 30000, UTF-8 byte count, header dedupe
+  const spFileScheme = await executeStreamPub(
+    [{ ok: true }],
+    { url: 'file:///etc/passwd', allowInsecureHttp: true }
+  );
+  assert.equal(spFileScheme.success, false);
+  assert.match(spFileScheme.error.message, /https/i);
+
+  let seenStreamInit = null;
+  let streamBodyCancelled = false;
+  global.fetch = async (_url, init) => {
+    seenStreamInit = init;
+    return {
+      ok: true,
+      status: 202,
+      headers: new Headers(),
+      body: { async cancel() { streamBodyCancelled = true; } }
+    };
+  };
+  const spOk = await executeStreamPub(
+    [{ msg: '你好🚀' }],
+    {
+      url: 'https://fcm.googleapis.com/ingest',
+      timeoutMs: -500,
+      headers: { 'content-type': 'application/json', authorization: 'Bearer old' },
+      tokenSecret: 'STOK',
+      secrets: { STOK: 'new-tok' }
+    }
+  );
+  assert.equal(spOk.success, true);
+  assert.equal(seenStreamInit.timeoutMs, 30000);
+  assert.equal(seenStreamInit.headers.Authorization, 'Bearer new-tok');
+  assert.equal(seenStreamInit.headers.authorization, undefined);
+  assert.equal(streamBodyCancelled, true);
+  assert.equal(spOk.data.summary.bytes, Buffer.byteLength(seenStreamInit.body, 'utf8'));
+  assert.ok(spOk.data.summary.bytes > seenStreamInit.body.length);
+  assert.equal(typeof spOk.metadata.timestamp, 'string');
+});
+
+test('final 11-package audit: kafka-publisher, slack-notifier, and telegram-bot SSRF, depth, headers, and Runtime parity', async t => {
+  const originalFetch = global.fetch;
+  const originalDeno = globalThis.Deno;
+  const originalSetTimeout = global.setTimeout;
+  t.after(() => {
+    global.fetch = originalFetch;
+    if (originalDeno === undefined) delete globalThis.Deno;
+    else globalThis.Deno = originalDeno;
+    global.setTimeout = originalSetTimeout;
+  });
+
+  let fetchCalls = 0;
+  global.fetch = async () => {
+    fetchCalls += 1;
+    return { ok: true, status: 200, text: async () => 'ok' };
+  };
+
+  // SSRF blocking across kafka-publisher, slack-notifier, telegram-bot (incl. trailing dot localhost., metadata, RFC1918, CGNAT, IPv6 ULA/link-local/mapped/NAT64)
+  const ssrfHosts = [
+    'http://169.254.169.254/services/a/b/c',
+    'https://10.0.0.1/services/a/b/c',
+    'https://100.64.0.1/services/a/b/c',
+    'https://0.0.0.0/services/a/b/c',
+    'https://[fe80::1]/services/a/b/c',
+    'https://[fc00::1]/services/a/b/c',
+    'https://[::ffff:127.0.0.1]/services/a/b/c',
+    'https://[64:ff9b::10.0.0.1]/services/a/b/c',
+    'https://localhost./services/a/b/c',
+    'https://metadata.google.internal/services/a/b/c',
+    'https://host.localdomain/services/a/b/c'
+  ];
+
+  for (const blockedUrl of ssrfHosts) {
+    const kRes = await executeKafka({
+      proxyUrl: blockedUrl,
+      allowPrivateHosts: true, // untrusted input flag must be ignored
+      topic: 'events',
+      messages: ['hi']
+    });
+    assert.equal(kRes.success, false, `kafka should block ${blockedUrl}`);
+    assert.equal(kRes.metadata.package, '@maitask/kafka-publisher');
+
+    const sRes = await executeSlack('hi', { webhookUrl: blockedUrl });
+    assert.equal(sRes.success, false, `slack should block ${blockedUrl}`);
+
+    const tRes = await executeTelegram('hi', {
+      baseUrl: blockedUrl,
+      botToken: '123:abc',
+      chatId: '1'
+    });
+    assert.equal(tRes.success, false, `telegram should block ${blockedUrl}`);
+  }
+  assert.equal(fetchCalls, 0);
+
+  // kafka rejects CRLF header values, hop-by-hop headers, case-insensitive duplicate headers, and deep JSON >64
+  const kCrlf = await executeKafka({
+    proxyUrl: 'https://fcm.googleapis.com',
+    topic: 'events',
+    messages: ['hi'],
+    headers: { 'X-Trace': 'ok\r\nInjected: 1' }
+  });
+  assert.equal(kCrlf.success, false);
+
+  const kDupHeader = await executeKafka({
+    proxyUrl: 'https://fedora.org',
+    topic: 'events',
+    messages: ['hi'],
+    headers: { 'X-Key': 'a', 'x-key': 'b' }
+  });
+  assert.equal(kDupHeader.success, false);
+
+  const makeDeepObj = depth => {
+    let node = { leaf: true };
+    for (let i = 0; i < depth; i += 1) node = { nested: node };
+    return node;
+  };
+  const kDeep = await executeKafka({
+    proxyUrl: 'https://fedora.org',
+    topic: 'events',
+    messages: [makeDeepObj(70)]
+  });
+  assert.equal(kDeep.success, false);
+  assert.match(kDeep.error.message, /depth/i);
+
+  // slack rejects javascript: iconUrl and deep blocks >64
+  const sBadIcon = await executeSlack('hi', {
+    webhookUrl: 'https://fcm.googleapis.com/services/T1/B1/S1',
+    iconUrl: 'javascript:alert(1)'
+  });
+  assert.equal(sBadIcon.success, false);
+  assert.match(sBadIcon.error.message, /iconUrl/i);
+
+  const sDeep = await executeSlack(
+    { blocks: [{ type: 'section', nested: makeDeepObj(70) }] },
+    { webhookUrl: 'https://fedora.org/services/T1/B1/S1' }
+  );
+  assert.equal(sDeep.success, false);
+  assert.match(sDeep.error.message, /depth/i);
+
+  // telegram rejects deep replyMarkup >64 and input.allowPrivateHosts
+  const tDeep = await executeTelegram('hi', {
+    baseUrl: 'https://fedora.org',
+    botToken: '123:abc',
+    chatId: '1',
+    replyMarkup: makeDeepObj(70)
+  });
+  assert.equal(tDeep.success, false);
+
+  const tUntrustedOpt = await executeTelegram(
+    { text: 'hi', allowPrivateHosts: true },
+    { baseUrl: 'https://10.0.0.5', botToken: '123:abc', chatId: '1' }
+  );
+  assert.equal(tUntrustedOpt.success, false);
+
+  // Public fc*/fe* hosts succeed + Runtime op_http_request does not schedule JS setTimeout + rejects non-canonical bodyBase64
+  global.setTimeout = () => {
+    throw new Error('Runtime op_http_request path must not create JS timers');
+  };
+  globalThis.Deno = {
+    core: {
+      ops: {
+        async op_http_request(url) {
+          if (url.includes('bad-b64')) {
+            return { status: 200, headers: {}, bodyBase64: 'AB==' };
+          }
+          if (url.includes('services')) {
+            return { status: 200, headers: {}, bodyBase64: Buffer.from('ok').toString('base64') };
+          }
+          if (url.includes('/bot')) {
+            return {
+              status: 200,
+              headers: {},
+              bodyBase64: Buffer.from(JSON.stringify({ ok: true, result: { message_id: 7, chat: { id: 1 }, text: 'hi' } })).toString('base64')
+            };
+          }
+          return {
+            status: 200,
+            headers: {},
+            bodyBase64: Buffer.from(JSON.stringify({ offsets: [{ partition: 0, offset: 5 }] })).toString('base64')
+          };
+        }
+      }
+    }
+  };
+
+  assert.equal((await executeKafka({ proxyUrl: 'https://fcm.googleapis.com', topic: 'events', messages: ['ok'] })).success, true);
+  assert.equal((await executeKafka({ proxyUrl: 'https://10.0.0.5', topic: 'events', messages: ['ok'] }, { allowPrivateHosts: true })).success, true);
+  assert.equal((await executeKafka({ proxyUrl: 'https://bad-b64.example', topic: 'events', messages: ['ok'] })).success, false);
+
+  assert.equal((await executeSlack('ok', { webhookUrl: 'https://fedora.org/services/T1/B1/S1' })).success, true);
+  assert.equal((await executeSlack('ok', { webhookUrl: 'https://10.0.0.5/services/T1/B1/S1', allowPrivateHosts: true })).success, true);
+  assert.equal((await executeSlack('ok', { webhookUrl: 'https://bad-b64.example/services/T1/B1/S1' })).success, false);
+
+  assert.equal((await executeTelegram('ok', { baseUrl: 'https://fcm.googleapis.com', botToken: '123:abc', chatId: '1' })).success, true);
+  assert.equal((await executeTelegram('ok', { baseUrl: 'https://10.0.0.5', botToken: '123:abc', chatId: '1', allowPrivateHosts: true })).success, true);
+  assert.equal((await executeTelegram('ok', { baseUrl: 'https://bad-b64.example', botToken: '123:abc', chatId: '1' })).success, false);
+});
+
+test('final 11-package audit: file-processor, image-metadata, text-parser, and url-analyzer hardening', () => {
+  // 1. file-processor: cycles, depth, ReDoS regex rejection, numeric sort, ends_with '', between NaN, multiplier/round 0, negative limit, collision-free dedupe & groupBy
+  const cyc = { a: 1 };
+  cyc.self = cyc;
+  assert.equal(executeFileProc([cyc], { operation: 'transform' }).success, false);
+
+  let deepFilter = { field: 'x', operator: 'eq', value: 1 };
+  for (let i = 0; i < 70; i += 1) deepFilter = { not: deepFilter };
+  assert.equal(executeFileProc([{ x: 1 }], { operation: 'filter', filterRules: [deepFilter] }).success, false);
+
+  const redosFilter = executeFileProc(
+    [{ name: 'a'.repeat(40) + '!' }],
+    { operation: 'filter', filterRules: [{ field: 'name', operator: 'regex', value: '(a+)+$' }] }
+  );
+  assert.equal(redosFilter.success, false);
+  assert.match(redosFilter.error.message, /unsafe nested quantifiers/i);
+
+  const endsEmpty = executeFileProc(
+    [{ name: 'alpha' }],
+    { operation: 'filter', filterRules: [{ field: 'name', operator: 'ends_with', value: '' }] }
+  );
+  assert.equal(endsEmpty.success, true);
+  assert.equal(endsEmpty.data.result.length, 1);
+
+  const betweenNan = executeFileProc(
+    [{ score: 'not-a-number' }, { score: undefined }, { score: 50 }],
+    { operation: 'filter', filterRules: [{ field: 'score', operator: 'between', min: 10, max: 100 }] }
+  );
+  assert.equal(betweenNan.success, true);
+  assert.deepEqual(betweenNan.data.result, [{ score: 50 }]);
+
+  const numSort = executeFileProc(
+    [{ v: 10 }, { v: 2 }, { v: 1 }],
+    { operation: 'filter', sort: { field: 'v', direction: 'asc' } }
+  );
+  assert.equal(numSort.success, true);
+  assert.deepEqual(numSort.data.result.map(r => r.v), [1, 2, 10]);
+
+  const zeroMath = executeFileProc(
+    [{ price: 12.7 }],
+    {
+      operation: 'transform',
+      transformRules: {
+        zeroed: { from: 'price', multiplier: 0 },
+        rounded: { from: 'price', round: 0 }
+      }
+    }
+  );
+  assert.equal(zeroMath.success, true);
+  assert.deepEqual(zeroMath.data.result, [{ zeroed: 0, rounded: 13 }]);
+
+  const negLimit = executeFileProc([{ a: 1 }, { a: 2 }], { operation: 'filter', limit: -1 });
+  assert.equal(negLimit.success, true);
+  assert.deepEqual(negLimit.data.result, []);
+
+  const dedupeCollision = executeFileProc(
+    [{ a: 'x::y', b: 'z' }, { a: 'x', b: 'y::z' }],
+    { operation: 'filter', preprocess: { type: 'deduplicate', keys: ['a', 'b'] } }
+  );
+  assert.equal(dedupeCollision.success, true);
+  assert.equal(dedupeCollision.data.result.length, 2);
+
+  const aggIds = executeFileProc(
+    [{ code: '00123', val: 10 }, { code: '00123', val: 20 }],
+    { operation: 'aggregate', aggregateRules: { groupBy: ['code'], metrics: [{ op: 'avg', field: 'val', as: 'avgVal' }] } }
+  );
+  assert.equal(aggIds.success, true);
+  assert.equal(aggIds.data.result[0].code, '00123');
+  assert.equal(aggIds.data.result[0].avgVal, 15);
+
+  const nullProtoMap = Object.create(null);
+  nullProtoMap.ok = 'mapped';
+  const mapNullProto = executeFileProc(
+    [{ status: 'ok', hasOwnProperty: 'safe' }],
+    { operation: 'transform', transformRules: { label: { compute: { op: 'map', field: 'status', map: nullProtoMap } } } }
+  );
+  assert.equal(mapNullProto.success, true);
+  assert.equal(mapNullProto.data.result[0].label, 'mapped');
+
+  // 2. image-metadata: VP8L 25-byte, corrupt PNG non-IHDR, JPEG EXIF after SOS ignored, BMP OS/2 & Windows, SVG header/viewBox/truncated, data URI & invalid base64
+  const vp8l = Buffer.alloc(25, 0);
+  vp8l.write('RIFF', 0);
+  vp8l.writeUInt32LE(17, 4);
+  vp8l.write('WEBP', 8);
+  vp8l.write('VP8L', 12);
+  vp8l.writeUInt32LE(5, 16);
+  vp8l[20] = 0x2f;
+  const bits = (640 - 1) | ((480 - 1) << 14);
+  vp8l.writeUInt32LE(bits >>> 0, 21);
+  const vp8lRes = executeImageMeta({ base64: vp8l.toString('base64') });
+  assert.equal(vp8lRes.success, true);
+  assert.equal(vp8lRes.data.format, 'WebP');
+  assert.deepEqual(vp8lRes.data.dimensions, { width: 640, height: 480 });
+
+  // Fake PNG with garbage instead of IHDR chunk
+  const fakePng = Buffer.alloc(32, 0);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(fakePng, 0);
+  fakePng.write('NOPE', 12);
+  const fakePngRes = executeImageMeta(fakePng);
+  assert.equal(fakePngRes.success, true);
+  assert.equal(fakePngRes.data.dimensions, null);
+  assert.equal(fakePngRes.data.colorInfo, null);
+
+  // JPEG with SOS followed by fake Exif bytes must NOT report hasExif: true
+  const jpegAfterSos = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xda, 0x00, 0x08,
+    0xff, 0xe1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+    0xff, 0xd9
+  ]);
+  const jpegRes = executeImageMeta(jpegAfterSos);
+  assert.equal(jpegRes.success, true);
+  assert.deepEqual(jpegRes.data.dimensions, { width: 32, height: 16 });
+  assert.deepEqual(jpegRes.data.exif, { hasExif: false });
+
+  // SVG valid (with XML prolog + viewBox) and truncated SVG header
+  const svgValid = executeImageMeta({
+    base64: Buffer.from('<?xml version="1.0"?><!-- comment --><svg viewBox="0 0 800 600"></svg>', 'utf8').toString('base64')
+  });
+  assert.equal(svgValid.success, true);
+  assert.equal(svgValid.data.format, 'SVG');
+  assert.deepEqual(svgValid.data.dimensions, { width: 800, height: 600 });
+
+  const svgTrunc = executeImageMeta({
+    base64: Buffer.from('<svg width="800" height="600"', 'utf8').toString('base64')
+  });
+  assert.equal(svgTrunc.success, true);
+  assert.equal(svgTrunc.data.format, 'SVG');
+  assert.equal(svgTrunc.data.dimensions, null);
+
+  // Data URI works; invalid base64 rejected
+  const dataUriPng = executeImageMeta(
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+L7N4xQAAAABJRU5ErkJggg=='
+  );
+  assert.equal(dataUriPng.success, true);
+  assert.deepEqual(dataUriPng.data.dimensions, { width: 1, height: 1 });
+  assert.equal(executeImageMeta({ base64: 'AB==' }).success, false);
+
+  // 3. text-parser: strictly O(N) markdown scanner, no image-as-link duplication, balanced parens, safe detectExtension
+  const startTxt = performance.now();
+  const advMd = '# Header\n' + '['.repeat(50000) + '](x)\n' + '[a]('.repeat(30000);
+  const advTxtRes = executeText({ text: advMd, extension: 'md' });
+  assert.equal(advTxtRes.success, true);
+  assert.ok(performance.now() - startTxt < 200, 'Expected linear-time markdown scanning in text-parser');
+
+  const mdLinksRes = executeText({
+    text: '# Doc\n![Logo](https://cdn.example/a_(1).png) and [Wiki](https://en.wikipedia.org/wiki/Foo_(bar))',
+    path: '/releases/v1.2/README'
+  });
+  assert.equal(mdLinksRes.success, true);
+  assert.equal(mdLinksRes.metadata.extension, null);
+  assert.equal(mdLinksRes.data.images.length, 1);
+  assert.equal(mdLinksRes.data.images[0].url, 'https://cdn.example/a_(1).png');
+  assert.equal(mdLinksRes.data.links.length, 1);
+  assert.equal(mdLinksRes.data.links[0].url, 'https://en.wikipedia.org/wiki/Foo_(bar)');
+  assert.equal(executeText({ base64: 'AB==' }).metadata.package, '@maitask/text-parser');
+
+  // 4. url-analyzer: credential redaction, uppercase protocol/wss, punycode IDN, IPv4/IPv6 validation, query arrays & prototype safety
+  const credRes = executeUrl('https://alice:supersecret@example.com:8443/path?tag=a&tag=b&__proto__=bad', { operation: 'analyze' });
+  assert.equal(credRes.success, true);
+  assert.equal(credRes.metadata.package, '@maitask/url-analyzer');
+  assert.doesNotMatch(JSON.stringify(credRes), /supersecret|alice/);
+  assert.equal(credRes.result.security.hasAuth, true);
+  assert.equal(credRes.result.security.isSecure, true);
+  assert.deepEqual(credRes.result.query.params.tag, ['a', 'b']);
+  assert.equal(Object.hasOwn(credRes.result.query.params, '__proto__'), false);
+
+  const idnVal = executeUrl('https://münchen.de/path', { operation: 'validate' });
+  assert.equal(idnVal.success, true);
+  assert.equal(idnVal.result.valid, true);
+
+  const idnNorm = executeUrl('HTTPS://münchen.de:443/a/b/../c/./d/?z=1&a=2&a=1', { operation: 'normalize' });
+  assert.equal(idnNorm.success, true);
+  assert.equal(idnNorm.result.normalized, 'https://xn--mnchen-3ya.de/a/c/d?a=2&a=1&z=1');
+
+  const wssAnalyze = executeUrl('WSS://example.com:443/ws', { operation: 'analyze' });
+  assert.equal(wssAnalyze.success, true);
+  assert.equal(wssAnalyze.result.validation.valid, true);
+  assert.equal(wssAnalyze.result.security.isSecure, true);
+
+  const octalIp = executeUrl('http://0127.0.0.1/admin', { operation: 'validate' });
+  assert.equal(octalIp.result.valid, false);
+  const shortIp = executeUrl('http://127.1/admin', { operation: 'validate' });
+  assert.equal(shortIp.result.valid, false);
+  const ipAnalyze = executeUrl('https://192.168.1.1/status', { operation: 'analyze' });
+  assert.equal(ipAnalyze.result.domain.tld, null);
+  assert.equal(ipAnalyze.result.domain.domain, '192.168.1.1');
+});

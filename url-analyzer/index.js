@@ -5,18 +5,32 @@
  * Features:
  * - URL parsing and component extraction
  * - Query string parsing
- * - URL validation
+ * - URL validation (IPv4, IPv6, punycode/IDN, ports)
  * - URL normalization
  * - Domain analysis
+ * - Credential redaction by default
  *
  * @version 0.1.1
  * @author Maitask Team
  * @license MIT
  */
 
+const PACKAGE_VERSION = '0.1.1';
+const MAX_URL_LENGTH = 65536;
+const MAX_QUERY_PARAMS = 2000;
+const SUPPORTED_PROTOCOLS = new Set(['http', 'https', 'ftp', 'ws', 'wss']);
+const SECURE_PROTOCOLS = new Set(['https', 'wss']);
+const DEFAULT_PORTS = Object.assign(Object.create(null), {
+    http: 80,
+    https: 443,
+    ftp: 21,
+    ws: 80,
+    wss: 443
+});
+
 /**
  * Main execution function
- * @param {Object} input - Input URL or config
+ * @param {Object|string} input - Input URL or config
  * @param {Object} options - Analysis options
  * @param {Object} context - Execution context
  * @returns {Object} URL analysis results
@@ -24,25 +38,27 @@
 function execute(input, options = {}, context = {}) {
     try {
         const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
-        const url = ensureUrl(input);
-        const operation = safeOptions.operation || 'parse';
+        const rawUrl = ensureUrl(input);
+        const operation = String(safeOptions.operation || 'parse');
+        const redactCredentials = safeOptions.redactCredentials !== false;
+        const outputUrl = redactCredentials ? redactUrlCredentials(rawUrl) : rawUrl;
 
         let result;
         switch (operation) {
             case 'parse':
-                result = parseUrl(url);
+                result = parseUrl(rawUrl, { redactCredentials });
                 break;
             case 'validate':
-                result = validateUrl(url);
+                result = validateUrl(rawUrl, { redactCredentials });
                 break;
             case 'normalize':
-                result = normalizeUrl(url);
+                result = normalizeUrl(rawUrl, { redactCredentials });
                 break;
             case 'query':
-                result = parseQueryString(url);
+                result = parseQueryString(rawUrl);
                 break;
             case 'analyze':
-                result = analyzeUrl(url);
+                result = analyzeUrl(rawUrl, { redactCredentials });
                 break;
             default:
                 throw new Error(`Unknown operation: ${operation}`);
@@ -50,58 +66,90 @@ function execute(input, options = {}, context = {}) {
 
         return {
             success: true,
-            url,
+            url: outputUrl,
             operation,
             result,
             metadata: {
+                package: '@maitask/url-analyzer',
                 timestamp: new Date().toISOString(),
-                version: '0.1.1'
+                version: PACKAGE_VERSION
             }
         };
     } catch (error) {
         return {
             success: false,
             error: {
-                message: error.message || 'URL analysis error',
+                message: sanitizeErrorMessage(error?.message || 'URL analysis error'),
                 code: 'URL_ERROR',
-                type: error.constructor.name
+                type: error?.constructor?.name || 'Error'
             },
             metadata: {
+                package: '@maitask/url-analyzer',
                 timestamp: new Date().toISOString(),
-                version: '0.1.1'
+                version: PACKAGE_VERSION
             }
         };
     }
 }
 
-if (typeof module !== "undefined") {
-  module.exports = { execute };
+if (typeof module !== 'undefined') {
+    module.exports = { execute };
 }
 execute;
 
+function sanitizeErrorMessage(message) {
+    return String(message || 'URL analysis error').replace(
+        /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi,
+        '[redacted-url]'
+    );
+}
+
 /**
- * Ensure input is URL string
+ * Ensure input is a bounded URL string
  */
 function ensureUrl(input) {
+    let raw = null;
     if (typeof input === 'string') {
-        return input.trim();
+        raw = input.trim();
+    } else if (input && typeof input === 'object') {
+        if (Object.hasOwn(input, 'url') && typeof input.url === 'string') {
+            raw = input.url.trim();
+        } else if (Object.hasOwn(input, 'text') && typeof input.text === 'string') {
+            raw = input.text.trim();
+        }
     }
 
-    if (input && typeof input.url === 'string') {
-        return input.url.trim();
+    if (raw === null || raw.length === 0) {
+        throw new Error('Invalid input: URL string expected');
     }
-
-    if (input && typeof input.text === 'string') {
-        return input.text.trim();
+    if (raw.length > MAX_URL_LENGTH) {
+        throw new Error(`URL exceeds maximum length of ${MAX_URL_LENGTH} characters`);
     }
+    return raw;
+}
 
-    throw new Error('Invalid input: URL string expected');
+function redactUrlCredentials(url) {
+    const urlPattern = /^(?:([^:/?#]+):)?(?:\/\/([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/;
+    const match = url.match(urlPattern);
+    if (!match || !match[2]) return url;
+    const authority = match[2];
+    const atIndex = authority.lastIndexOf('@');
+    if (atIndex === -1) return url;
+    const hostPort = authority.slice(atIndex + 1);
+    const schemePart = match[1] ? `${match[1]}:` : '';
+    const pathPart = match[3] || '';
+    const queryPart = match[4] !== undefined ? `?${match[4]}` : '';
+    const fragPart = match[5] !== undefined ? `#${match[5]}` : '';
+    return `${schemePart}//[redacted]@${hostPort}${pathPart}${queryPart}${fragPart}`;
 }
 
 /**
  * Parse URL into components
  */
-function parseUrl(url) {
+function parseUrl(url, { redactCredentials = true } = {}) {
+    if (/[\u0000-\u001f\u007f]/.test(url)) {
+        throw new Error('URL must not contain control characters');
+    }
     const urlPattern = /^(?:([^:/?#]+):)?(?:\/\/([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/;
     const match = url.match(urlPattern);
 
@@ -109,26 +157,34 @@ function parseUrl(url) {
         throw new Error('Invalid URL format');
     }
 
-    const [, protocol, authority, path, query, fragment] = match;
+    const [, protocol, rawAuthority, path, query, fragment] = match;
+    const auth = parseAuthority(rawAuthority || '');
 
-    const auth = parseAuthority(authority || '');
+    const hasCredentials = auth.username !== null || auth.password !== null;
+    const safeUsername = redactCredentials && auth.username !== null ? '[redacted]' : auth.username;
+    const safePassword = redactCredentials && auth.password !== null ? '[redacted]' : auth.password;
+    const safeAuthority =
+        rawAuthority
+            ? (redactCredentials && hasCredentials ? `[redacted]@${auth.host || ''}` : rawAuthority)
+            : null;
 
     return {
         protocol: protocol || null,
         scheme: protocol || null,
-        authority: authority || null,
-        ...auth,
+        authority: safeAuthority,
+        username: safeUsername,
+        password: safePassword,
+        host: auth.host,
+        hostname: auth.hostname,
+        port: auth.port,
         path: path || '/',
         query: query || null,
-        queryParams: query ? parseQueryParams(query) : {},
+        queryParams: parseQueryParams(query || ''),
         fragment: fragment || null,
         hash: fragment ? `#${fragment}` : null
     };
 }
 
-/**
- * Parse authority component
- */
 function isSafeKey(key) {
     return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
 }
@@ -178,7 +234,7 @@ function parseAuthority(authority) {
         const ipv6Match = hostPort.match(/^\[([^\]]+)\](?::(\d+))?$/);
         if (ipv6Match) {
             hostname = `[${ipv6Match[1]}]`;
-            port = ipv6Match[2] ? parseInt(ipv6Match[2], 10) : null;
+            port = ipv6Match[2] ? parsePortNumber(ipv6Match[2]) : null;
         } else {
             hostname = hostPort;
         }
@@ -186,7 +242,7 @@ function parseAuthority(authority) {
         const colonIdx = hostPort.lastIndexOf(':');
         if (colonIdx !== -1 && /^\d+$/.test(hostPort.slice(colonIdx + 1))) {
             hostname = hostPort.slice(0, colonIdx) || null;
-            port = parseInt(hostPort.slice(colonIdx + 1), 10);
+            port = parsePortNumber(hostPort.slice(colonIdx + 1));
         } else {
             hostname = hostPort || null;
         }
@@ -195,14 +251,20 @@ function parseAuthority(authority) {
     return {
         username,
         password,
-        host: hostPort || authority,
+        host: hostPort || null,
         hostname,
         port
     };
 }
 
+function parsePortNumber(rawPort) {
+    if (rawPort.length > 7) return Number.MAX_SAFE_INTEGER;
+    const parsed = Number.parseInt(rawPort, 10);
+    return Number.isSafeInteger(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
+}
+
 /**
- * Parse query string into key-value pairs
+ * Parse query string into key-value pairs (prototype-safe, bounded)
  */
 function parseQueryParams(query) {
     const params = Object.create(null);
@@ -210,6 +272,9 @@ function parseQueryParams(query) {
     if (!query) return params;
 
     const pairs = query.split('&');
+    if (pairs.length > MAX_QUERY_PARAMS) {
+        throw new Error(`Query string exceeds maximum limit of ${MAX_QUERY_PARAMS} parameters`);
+    }
 
     for (const pair of pairs) {
         if (!pair) continue;
@@ -238,7 +303,7 @@ function parseQueryParams(query) {
  * Parse query string from URL
  */
 function parseQueryString(url) {
-    const parsed = parseUrl(url);
+    const parsed = parseUrl(url, { redactCredentials: true });
     return {
         query: parsed.query,
         params: parsed.queryParams
@@ -248,27 +313,25 @@ function parseQueryString(url) {
 /**
  * Validate URL
  */
-function validateUrl(url) {
+function validateUrl(url, { redactCredentials = true } = {}) {
     const issues = [];
 
     try {
-        const parsed = parseUrl(url);
+        const parsed = parseUrl(url, { redactCredentials });
 
         if (!parsed.protocol) {
             issues.push('Missing protocol');
-        } else if (!['http', 'https', 'ftp', 'ws', 'wss'].includes(parsed.protocol)) {
+        } else if (!SUPPORTED_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
             issues.push(`Unsupported protocol: ${parsed.protocol}`);
         }
 
         if (!parsed.hostname) {
             issues.push('Missing hostname');
-        } else {
-            if (!isValidHostname(parsed.hostname)) {
-                issues.push('Invalid hostname format');
-            }
+        } else if (!isValidHostname(parsed.hostname)) {
+            issues.push('Invalid hostname format');
         }
 
-        if (parsed.port !== null && (parsed.port < 1 || parsed.port > 65535)) {
+        if (parsed.port !== null && (!Number.isSafeInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535)) {
             issues.push('Invalid port number');
         }
 
@@ -280,33 +343,79 @@ function validateUrl(url) {
     } catch (error) {
         return {
             valid: false,
-            issues: [error.message],
+            issues: [sanitizeErrorMessage(error?.message || 'Invalid URL')],
             parsed: null
         };
     }
 }
 
+function toAsciiHostname(hostname) {
+    if (!hostname) return null;
+    if (!/[^\x00-\x7f]/.test(hostname)) {
+        return hostname.toLowerCase();
+    }
+    try {
+        const converted = new URL(`http://${hostname}`).hostname;
+        return converted ? converted.toLowerCase() : null;
+    } catch {
+        return null;
+    }
+}
+
+function isIpv4Literal(hostname) {
+    const match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!match) return false;
+    for (let i = 1; i <= 4; i += 1) {
+        const octet = match[i];
+        if (octet.length > 1 && octet.startsWith('0')) return false;
+        const num = Number(octet);
+        if (num < 0 || num > 255) return false;
+    }
+    return true;
+}
+
 /**
- * Validate hostname
+ * Validate hostname (IPv4, IPv6 with optional zone ID, ASCII and IDN/punycode domains)
  */
 function isValidHostname(hostname) {
-    if (!hostname) return false;
+    if (!hostname || typeof hostname !== 'string') return false;
 
     if (hostname.startsWith('[') && hostname.endsWith(']')) {
-        const inner = hostname.slice(1, -1).split('%')[0];
-        return isValidIpv6(inner);
+        const innerRaw = hostname.slice(1, -1);
+        const zoneIdx = innerRaw.indexOf('%');
+        let address = innerRaw;
+        if (zoneIdx !== -1) {
+            const zone = innerRaw.slice(zoneIdx + 1);
+            if (!zone || !/^[A-Za-z0-9._~%-]+$/.test(zone)) return false;
+            address = innerRaw.slice(0, zoneIdx);
+        }
+        return isValidIpv6(address);
     }
 
-    if (hostname.match(/^\d+\.\d+\.\d+\.\d+$/)) {
-        const parts = hostname.split('.');
-        return parts.every(p => {
-            const num = parseInt(p, 10);
-            return num >= 0 && num <= 255;
-        });
+    if (/^\d+(?:\.\d+)*$/.test(hostname)) {
+        return isIpv4Literal(hostname);
     }
 
-    const domainPattern = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
-    return domainPattern.test(hostname);
+    const ascii = toAsciiHostname(hostname);
+    if (!ascii) return false;
+
+    // Allow at most one trailing FQDN dot
+    const domain = ascii.endsWith('.') ? ascii.slice(0, -1) : ascii;
+    if (!domain || domain.length > 253 || domain.endsWith('.')) return false;
+
+    const labels = domain.split('.');
+    for (let i = 0; i < labels.length; i += 1) {
+        const label = labels[i];
+        if (!label || label.length > 63 || !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) {
+            return false;
+        }
+    }
+
+    // Reject all-numeric TLD labels (e.g., 127.1 or example.123)
+    const lastLabel = labels[labels.length - 1];
+    if (/^\d+$/.test(lastLabel)) return false;
+
+    return true;
 }
 
 function isValidIpv6(address) {
@@ -321,10 +430,8 @@ function isValidIpv6(address) {
             if (!token) return null;
             if (token.includes('.')) {
                 if (i !== tokens.length - 1) return null;
-                const v4 = token.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-                if (!v4) return null;
-                const octets = v4.slice(1).map(Number);
-                if (octets.some(o => o < 0 || o > 255)) return null;
+                if (!isIpv4Literal(token)) return null;
+                const octets = token.split('.').map(Number);
                 out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
             } else {
                 if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
@@ -341,23 +448,46 @@ function isValidIpv6(address) {
     return left.length + right.length < 8;
 }
 
+function normalizePathSegments(rawPath) {
+    let path = (rawPath || '/').replace(/\/+/g, '/');
+    const isAbsolute = path.startsWith('/');
+    const segments = path.split('/');
+    const stack = [];
+    for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i];
+        if (!seg || seg === '.') continue;
+        if (seg === '..') {
+            if (stack.length > 0) stack.pop();
+        } else {
+            stack.push(seg);
+        }
+    }
+    const resolved = (isAbsolute ? '/' : '') + stack.join('/');
+    return resolved || '/';
+}
+
 /**
  * Normalize URL
  */
-function normalizeUrl(url) {
-    const parsed = parseUrl(url);
+function normalizeUrl(url, { redactCredentials = true } = {}) {
+    const parsed = parseUrl(url, { redactCredentials });
+    if (!parsed.hostname) {
+        throw new Error('Cannot normalize URL without a hostname');
+    }
 
     const protocol = (parsed.protocol || 'http').toLowerCase();
-    const hostname = (parsed.hostname || '').toLowerCase();
-
-    const defaultPorts = { http: 80, https: 443, ftp: 21 };
-    const port = parsed.port === defaultPorts[protocol] ? null : parsed.port;
-
-    let path = parsed.path || '/';
-    path = path.replace(/\/+/g, '/');
-    if (path !== '/' && path.endsWith('/')) {
-        path = path.slice(0, -1);
+    let hostname = parsed.hostname;
+    if (hostname.startsWith('[') && hostname.endsWith(']')) {
+        hostname = hostname.toLowerCase();
+    } else {
+        const ascii = toAsciiHostname(hostname);
+        hostname = (ascii || hostname.toLowerCase()).replace(/\.$/, '');
     }
+
+    const defaultPort = Object.hasOwn(DEFAULT_PORTS, protocol) ? DEFAULT_PORTS[protocol] : null;
+    const port = parsed.port === defaultPort ? null : parsed.port;
+
+    const path = normalizePathSegments(parsed.path || '/');
 
     const queryPairs = [];
     const sortedKeys = Object.keys(parsed.queryParams).sort();
@@ -374,12 +504,11 @@ function normalizeUrl(url) {
 
     const query = queryPairs.length > 0 ? `?${queryPairs.join('&')}` : '';
     const fragment = parsed.fragment ? `#${parsed.fragment}` : '';
-
     const portString = port ? `:${port}` : '';
     const normalized = `${protocol}://${hostname}${portString}${path}${query}${fragment}`;
 
     return {
-        original: url,
+        original: redactCredentials ? redactUrlCredentials(url) : url,
         normalized
     };
 }
@@ -387,12 +516,13 @@ function normalizeUrl(url) {
 /**
  * Analyze URL
  */
-function analyzeUrl(url) {
-    const parsed = parseUrl(url);
-    const validation = validateUrl(url);
+function analyzeUrl(url, { redactCredentials = true } = {}) {
+    const parsed = parseUrl(url, { redactCredentials });
+    const validation = validateUrl(url, { redactCredentials });
 
     const domain = extractDomain(parsed.hostname);
-    const pathSegments = parsed.path.split('/').filter(s => s);
+    const pathSegments = parsed.path.split('/').filter(Boolean);
+    const protoLower = (parsed.protocol || '').toLowerCase();
 
     return {
         ...parsed,
@@ -416,23 +546,28 @@ function analyzeUrl(url) {
             count: Object.keys(parsed.queryParams).length
         },
         security: {
-            isSecure: parsed.protocol === 'https',
-            hasAuth: !!(parsed.username || parsed.password),
-            hasFragment: !!parsed.fragment
+            isSecure: SECURE_PROTOCOLS.has(protoLower),
+            hasAuth: Boolean(parsed.username || parsed.password),
+            hasFragment: Boolean(parsed.fragment)
         }
     };
 }
 
 /**
- * Extract domain components
+ * Extract domain components (handles IPv4/IPv6 literals cleanly)
  */
 function extractDomain(hostname) {
     if (!hostname) return { subdomain: null, domain: null, tld: null };
 
-    const parts = hostname.split('.');
+    if ((hostname.startsWith('[') && hostname.endsWith(']')) || isIpv4Literal(hostname)) {
+        return { subdomain: null, domain: hostname, tld: null };
+    }
+
+    const clean = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+    const parts = clean.split('.');
 
     if (parts.length < 2) {
-        return { subdomain: null, domain: hostname, tld: null };
+        return { subdomain: null, domain: clean, tld: null };
     }
 
     const tld = parts[parts.length - 1];
@@ -446,6 +581,8 @@ function extractDomain(hostname) {
  * Extract file extension from path
  */
 function extractExtension(path) {
-    const match = path.match(/\.([a-z0-9]+)$/i);
+    const lastSlash = path.lastIndexOf('/');
+    const segment = lastSlash === -1 ? path : path.slice(lastSlash + 1);
+    const match = segment.match(/\.([a-z0-9]+)$/i);
     return match ? match[1] : null;
 }

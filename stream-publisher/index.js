@@ -6,14 +6,29 @@
  * @author Maitask Team
  * @license MIT
  */
+
+const PACKAGE_VERSION = '0.1.1';
 const MAX_ERROR_BYTES = 16 * 1024;
+const MAX_ERROR_MESSAGE_LENGTH = 16 * 1024;
+const MAX_STREAM_EVENTS = 100000;
+const MAX_STREAM_PAYLOAD_BYTES = 10 * 1024 * 1024;
+const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection']);
+const SENSITIVE_HEADER_NAMES = new Set([
+    'authorization',
+    'proxy-authorization',
+    'x-api-key',
+    'api-key',
+    'cookie',
+    'set-cookie',
+    'x-auth-token'
+]);
 
 async function execute(input, options = {}, context = {}) {
     const activeSecrets = [];
     try {
         const safeOptions = isPlainObject(options) ? options : {};
         const safeContext = isPlainObject(context) ? context : {};
-        if (!input) {
+        if (input === null || input === undefined || input === '') {
             throw new Error('Input data is required for streaming');
         }
 
@@ -21,20 +36,29 @@ async function execute(input, options = {}, context = {}) {
         if (data.length === 0) {
             throw new Error('Input data is empty');
         }
+        if (data.length > MAX_STREAM_EVENTS) {
+            throw new Error(`Stream event count exceeds ${MAX_STREAM_EVENTS} limit`);
+        }
 
         const mode = safeOptions.mode || 'chunked';
         if (!['chunked', 'sse'].includes(mode)) {
             throw new Error('Stream mode must be "chunked" or "sse"');
         }
 
-        const url = new URL(String(safeOptions.url || safeOptions.endpoint || '').trim());
+        const rawUrl = String(safeOptions.url || safeOptions.endpoint || '').trim();
+        let url;
+        try {
+            url = new URL(rawUrl);
+        } catch {
+            throw new Error('url must be a valid HTTP or HTTPS URL');
+        }
         if (url.username || url.password) {
             throw new Error('url must not include embedded credentials');
         }
-        if (url.protocol !== 'https:' && safeOptions.allowInsecureHttp !== true) {
+        if (url.protocol !== 'https:' && !(url.protocol === 'http:' && safeOptions.allowInsecureHttp === true)) {
             throw new Error('url must use https unless allowInsecureHttp is enabled');
         }
-        if (safeOptions.allowPrivateHosts !== true && isBlockedHost(url.hostname)) {
+        if (safeOptions.allowPrivateHosts !== true && isPrivateOrLocalHost(url.hostname)) {
             throw new Error('url host is not permitted');
         }
 
@@ -47,41 +71,24 @@ async function execute(input, options = {}, context = {}) {
                 activeSecrets.push(value);
             }
         }
-        const rawHeaders = isPlainObject(safeOptions.headers) ? safeOptions.headers : {};
-        const headers = Object.create(null);
-        for (const k of Object.keys(rawHeaders)) {
-            if (!Object.hasOwn(rawHeaders, k) || !isSafeKey(k)) continue;
-            const v = rawHeaders[k];
-            if (v == null) continue;
-            if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k) || /[\r\n\0]/.test(String(v))) {
-                throw new Error(`Invalid header '${k}'`);
-            }
-            headers[k] = String(v);
-        }
-        const tokenSecret = safeOptions.tokenSecret;
-        if (tokenSecret) {
-            const secretKey = String(tokenSecret);
-            if (!isSafeKey(secretKey) || !Object.hasOwn(secrets, secretKey) || !secrets[secretKey]) {
-                throw new Error(`secret '${secretKey}' is required`);
-            }
-            headers.Authorization = `Bearer ${secrets[secretKey]}`;
-        }
-        if (mode === 'sse') {
-            headers['Content-Type'] = headers['Content-Type'] || 'text/event-stream';
-        } else {
-            headers['Content-Type'] = headers['Content-Type'] || 'application/x-ndjson';
-        }
+
+        const headers = buildRequestHeaders(safeOptions, mode, secrets, activeSecrets);
 
         const streamData = prepareStreamData(data, mode);
         const eventName = String(safeOptions.event_name || safeOptions.eventName || 'message');
-        if (/[\r\n]/.test(eventName)) {
-            throw new Error('event_name must not contain newline characters');
+        if (/[\r\n\0]/.test(eventName)) {
+            throw new Error('event_name must not contain newline or NUL characters');
         }
         const body = mode === 'sse'
-            ? streamData.map(item => `event: ${eventName}\ndata: ${JSON.stringify(item.data)}\n\n`).join('')
-            : streamData.map(item => JSON.stringify(item)).join('\n') + '\n';
+            ? streamData.map(item => `event: ${eventName}\ndata: ${JSON.stringify(item.data === undefined ? null : item.data)}\n\n`).join('')
+            : streamData.map(item => JSON.stringify(item === undefined ? null : item)).join('\n') + '\n';
 
-        const timeoutMs = Math.min(Math.max(Number(safeOptions.timeoutMs) || 30000, 1), 120000);
+        const bodyBytes = utf8ByteLength(body);
+        if (bodyBytes > MAX_STREAM_PAYLOAD_BYTES) {
+            throw new Error(`Stream payload exceeds ${MAX_STREAM_PAYLOAD_BYTES} byte limit`);
+        }
+
+        const timeoutMs = readTimeout(safeOptions.timeoutMs);
         const runtimeFetch = usesMaitaskRuntimeFetch();
         const controller = runtimeFetch ? null : new AbortController();
         const timer = runtimeFetch ? null : setTimeout(() => controller.abort(), timeoutMs);
@@ -112,9 +119,7 @@ async function execute(input, options = {}, context = {}) {
         }
 
         if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-            if (response?.body && typeof response.body.cancel === 'function') {
-                try { await response.body.cancel(); } catch {}
-            }
+            await cancelBodyQuietly(response);
             throw new Error('Stream publisher does not follow HTTP redirects');
         }
 
@@ -122,6 +127,9 @@ async function execute(input, options = {}, context = {}) {
             const errorText = await readBoundedErrorText(response, MAX_ERROR_BYTES);
             throw new Error(errorText || `Stream publish failed with status ${response.status}`);
         }
+
+        await cancelBodyQuietly(response);
+        const now = new Date().toISOString();
 
         return {
             success: true,
@@ -131,18 +139,20 @@ async function execute(input, options = {}, context = {}) {
                     mode,
                     eventCount: streamData.length,
                     status: response.status,
-                    bytes: body.length
+                    bytes: bodyBytes
                 }
             },
             metadata: {
                 package: '@maitask/stream-publisher',
-                version: '0.1.1',
+                version: PACKAGE_VERSION,
                 endpoint: `${url.origin}${url.pathname}`,
                 mode,
-                publishedAt: new Date().toISOString()
+                timestamp: now,
+                publishedAt: now
             }
         };
     } catch (error) {
+        const now = new Date().toISOString();
         return {
             success: false,
             error: {
@@ -152,11 +162,96 @@ async function execute(input, options = {}, context = {}) {
             },
             metadata: {
                 package: '@maitask/stream-publisher',
-                publishedAt: new Date().toISOString(),
-                version: '0.1.1'
+                timestamp: now,
+                publishedAt: now,
+                version: PACKAGE_VERSION
             }
         };
     }
+}
+
+function buildRequestHeaders(safeOptions, mode, secrets, activeSecrets) {
+    const rawHeaders = isPlainObject(safeOptions.headers) ? safeOptions.headers : {};
+    const canonical = new Map();
+    for (const k of Object.keys(rawHeaders)) {
+        if (!Object.hasOwn(rawHeaders, k) || !isSafeKey(k)) continue;
+        const v = rawHeaders[k];
+        if (v == null) continue;
+        const strVal = String(v);
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k) || /[\r\n\0]/.test(strVal)) {
+            throw new Error(`Invalid header '${k}'`);
+        }
+        const lower = k.toLowerCase();
+        if (FORBIDDEN_HEADERS.has(lower)) {
+            throw new Error(`Header '${k}' is not permitted`);
+        }
+        canonical.set(lower, [k, strVal]);
+    }
+
+    const tokenSecret = safeOptions.tokenSecret;
+    if (tokenSecret) {
+        const secretKey = String(tokenSecret);
+        if (!isSafeKey(secretKey) || !Object.hasOwn(secrets, secretKey) || !secrets[secretKey]) {
+            throw new Error(`secret '${secretKey}' is required`);
+        }
+        canonical.set('authorization', ['Authorization', `Bearer ${secrets[secretKey]}`]);
+    }
+
+    if (!canonical.has('content-type')) {
+        canonical.set('content-type', [
+            'Content-Type',
+            mode === 'sse' ? 'text/event-stream' : 'application/x-ndjson'
+        ]);
+    }
+
+    const headers = Object.create(null);
+    for (const [lower, [name, val]] of canonical.entries()) {
+        headers[name] = val;
+        if (SENSITIVE_HEADER_NAMES.has(lower) && val) {
+            activeSecrets.push(val);
+            for (const part of val.split(/\s+/)) {
+                if (part.length >= 6) activeSecrets.push(part);
+            }
+        }
+    }
+    return headers;
+}
+
+function readTimeout(value) {
+    const raw = Number(value);
+    if (!Number.isFinite(raw) || raw <= 0) return 30000;
+    return Math.min(Math.max(Math.trunc(raw), 1), 120000);
+}
+
+async function cancelBodyQuietly(response) {
+    if (response?.body && typeof response.body.cancel === 'function') {
+        try { await response.body.cancel(); } catch {}
+    }
+}
+
+function toUint8Array(value) {
+    if (value instanceof Uint8Array) return value;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new Uint8Array(value);
+}
+
+function bytesToLatin1(bytes) {
+    const chunkSize = 0x8000;
+    const parts = [];
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize)));
+    }
+    return parts.join('');
+}
+
+function utf8ByteLength(text) {
+    if (typeof Buffer !== 'undefined') {
+        return Buffer.byteLength(text, 'utf8');
+    }
+    if (typeof TextEncoder === 'function') {
+        return new TextEncoder().encode(text).byteLength;
+    }
+    return text.length * 3;
 }
 
 async function readBoundedErrorText(response, maxBytes) {
@@ -170,9 +265,10 @@ async function readBoundedErrorText(response, maxBytes) {
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (value) {
+                    const chunk = toUint8Array(value);
                     const remaining = maxBytes - totalBytes;
-                    const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-                    out += decoder ? decoder.decode(slice, { stream: true }) : String.fromCharCode(...slice);
+                    const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+                    out += decoder ? decoder.decode(slice, { stream: true }) : bytesToLatin1(slice);
                     totalBytes += slice.byteLength;
                     if (totalBytes >= maxBytes) break;
                 }
@@ -194,12 +290,16 @@ async function readBoundedErrorText(response, maxBytes) {
 
 function redactSecrets(message, secrets) {
     let text = String(message || 'Unknown stream publishing error');
-    for (const secret of secrets || []) {
-        if (typeof secret === 'string' && secret) {
-            text = text.split(secret).join('[redacted]');
+    const uniqueSecrets = [...new Set((secrets || []).filter(s => typeof s === 'string' && s))]
+        .sort((a, b) => b.length - a.length);
+    for (const secret of uniqueSecrets) {
+        text = text.split(secret).join('[redacted]');
+        const encoded = encodeURIComponent(secret);
+        if (encoded !== secret) {
+            text = text.split(encoded).join('[redacted]');
         }
     }
-    return text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[redacted-url]');
+    return text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[redacted-url]').slice(0, MAX_ERROR_MESSAGE_LENGTH);
 }
 
 /**
@@ -207,7 +307,6 @@ function redactSecrets(message, secrets) {
  */
 function prepareStreamData(data, mode) {
     if (mode === 'sse') {
-        // SSE requires structured events
         return data.map((item, index) => ({
             id: index + 1,
             data: item,
@@ -215,7 +314,6 @@ function prepareStreamData(data, mode) {
         }));
     }
 
-    // Chunked mode uses raw data
     return data;
 }
 
@@ -246,7 +344,19 @@ function usesMaitaskRuntimeFetch() {
     );
 }
 
-function isBlockedHost(hostname) {
+function isPrivateOrLocalIpv4(a, b) {
+    return (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168)
+    );
+}
+
+function isPrivateOrLocalHost(hostname) {
     const normalized = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (
         !normalized ||
@@ -270,22 +380,22 @@ function isBlockedHost(hostname) {
         if (allZero || isLoopback) return true;
         if ((hextets[0] & 0xffc0) === 0xfe80) return true;
         if ((hextets[0] & 0xfe00) === 0xfc00) return true;
-        if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) return true;
+        if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+            return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+        }
+        if (hextets.slice(0, 6).every(part => part === 0)) {
+            return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+        }
+        if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets.slice(2, 6).every(part => part === 0)) {
+            return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+        }
         return false;
     }
     const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (!ipv4) return false;
     const [, a, b, c, d] = ipv4.map(Number);
     if ([a, b, c, d].some(octet => octet < 0 || octet > 255)) return true;
-    return (
-        a === 10 ||
-        a === 127 ||
-        a === 0 ||
-        (a === 100 && b >= 64 && b <= 127) ||
-        (a === 169 && b === 254) ||
-        (a === 172 && b >= 16 && b <= 31) ||
-        (a === 192 && b === 168)
-    );
+    return isPrivateOrLocalIpv4(a, b);
 }
 
 function parseIpv6Hextets(address) {
@@ -324,7 +434,7 @@ function parseIpv6Hextets(address) {
     return [...left, ...new Array(missing).fill(0), ...right];
 }
 
-if (typeof module !== "undefined") {
+if (typeof module !== 'undefined') {
   module.exports = { execute };
 }
 execute;

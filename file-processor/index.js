@@ -15,6 +15,12 @@
  * @license MIT
  */
 
+const PACKAGE_VERSION = '0.1.1';
+const MAX_RECURSION_DEPTH = 64;
+const MAX_REGEX_LENGTH = 512;
+const MAX_PIPELINE_STEPS = 100;
+const MAX_FLATTENED_ROWS = 200000;
+
 /**
  * Main execution function for data processing
  * @param {Object|Array|string} input - Input data to process
@@ -25,15 +31,15 @@
 function execute(input, options, context) {
     try {
         var resolvedOptions = normalizeOptions(options, input, context);
-        var operation = (resolvedOptions.operation || 'transform').toLowerCase();
-        var data = normalizeInput(input);
+        var operation = String(resolvedOptions.operation || 'transform').toLowerCase();
+        var data = normalizeInput(input, 0, new WeakSet());
         var metadata = {
             package: '@maitask/file-processor',
             operation: operation,
             inputCount: data.length,
             steps: [],
             executedAt: new Date().toISOString(),
-            version: '0.1.1'
+            version: PACKAGE_VERSION
         };
 
         var working = data.slice();
@@ -68,9 +74,10 @@ function execute(input, options, context) {
             metadata.steps.push({ type: 'sort', details: resolvedOptions.sort });
         }
 
-        if (typeof resolvedOptions.limit === 'number' && Array.isArray(result)) {
-            result = result.slice(0, resolvedOptions.limit);
-            metadata.steps.push({ type: 'limit', count: resolvedOptions.limit });
+        if (typeof resolvedOptions.limit === 'number' && Number.isFinite(resolvedOptions.limit) && Array.isArray(result)) {
+            var safeLimit = Math.max(0, Math.trunc(resolvedOptions.limit));
+            result = result.slice(0, safeLimit);
+            metadata.steps.push({ type: 'limit', count: safeLimit });
         }
 
         metadata.outputCount = Array.isArray(result) ? result.length : 1;
@@ -88,38 +95,54 @@ function execute(input, options, context) {
         return {
             success: false,
             error: {
-                message: error.message || 'File processing failed',
+                message: (error && error.message) || 'File processing failed',
                 code: 'FILE_PROCESSOR_ERROR',
-                type: error.name || 'FileProcessorError'
+                type: (error && error.name) || 'FileProcessorError'
             },
             metadata: {
                 package: '@maitask/file-processor',
                 executedAt: new Date().toISOString(),
-                version: '0.1.1'
+                version: PACKAGE_VERSION
             }
         };
     }
 }
 
 function normalizeOptions(options, _input, context) {
-    var merged = isPlainObject(options) ? deepClone(options) : {};
+    var merged = isPlainObject(options) ? deepClone(options, 0, new WeakSet()) : {};
 
     if (context && typeof context === 'object') {
         if (isPlainObject(context.defaultOptions)) {
-            merged = deepMerge(context.defaultOptions, merged);
+            merged = deepMerge(context.defaultOptions, merged, 0, new WeakSet());
         }
     }
 
     return merged;
 }
 
-function normalizeInput(input) {
+function normalizeInput(input, depth, seen) {
+    if (depth > MAX_RECURSION_DEPTH) {
+        throw new Error('Input nesting exceeds maximum depth of ' + MAX_RECURSION_DEPTH);
+    }
+
     if (input === null || input === undefined) {
         return [];
     }
 
     if (Array.isArray(input)) {
-        return input.map(function (item) { return isPlainObject(item) ? deepClone(item) : item; });
+        if (seen.has(input)) {
+            throw new Error('Input contains circular references');
+        }
+        seen.add(input);
+        try {
+            return input.map(function (item) {
+                return isPlainObject(item) || Array.isArray(item)
+                    ? deepClone(item, depth + 1, seen)
+                    : item;
+            });
+        } finally {
+            seen.delete(input);
+        }
     }
 
     if (typeof input === 'string') {
@@ -130,7 +153,7 @@ function normalizeInput(input) {
 
         try {
             var parsed = JSON.parse(trimmed);
-            return normalizeInput(parsed);
+            return normalizeInput(parsed, depth + 1, seen);
         } catch (err) {
             var lines = trimmed.split(/\r?\n/).filter(function (line) { return line.trim().length > 0; });
             return lines.map(function (line, index) {
@@ -140,16 +163,24 @@ function normalizeInput(input) {
     }
 
     if (isPlainObject(input)) {
-        if (Array.isArray(input.rows)) {
-            return normalizeInput(input.rows);
+        if (seen.has(input)) {
+            throw new Error('Input contains circular references');
         }
-        if (Array.isArray(input.records)) {
-            return normalizeInput(input.records);
+        seen.add(input);
+        try {
+            if (Object.hasOwn(input, 'rows') && Array.isArray(input.rows)) {
+                return normalizeInput(input.rows, depth + 1, seen);
+            }
+            if (Object.hasOwn(input, 'records') && Array.isArray(input.records)) {
+                return normalizeInput(input.records, depth + 1, seen);
+            }
+            if (Object.hasOwn(input, 'data') && Array.isArray(input.data)) {
+                return normalizeInput(input.data, depth + 1, seen);
+            }
+            return [deepClone(input, depth + 1, new WeakSet())];
+        } finally {
+            seen.delete(input);
         }
-        if (Array.isArray(input.data)) {
-            return normalizeInput(input.data);
-        }
-        return [deepClone(input)];
     }
 
     return [{ value: input }];
@@ -165,14 +196,16 @@ function applyPreprocess(data, config, metadata) {
             continue;
         }
 
-        var kind = (step.type || step.name || '').toLowerCase();
+        var kind = String(step.type || step.name || '').toLowerCase();
         if (kind === 'deduplicate' || kind === 'dedupe') {
             var seen = Object.create(null);
-            var keys = step.keys || (step.key ? [step.key] : []);
+            var keys = Array.isArray(step.keys) ? step.keys : (step.key ? [step.key] : []);
             var unique = [];
             for (var j = 0; j < working.length; j++) {
                 var item = working[j];
-                var signature = keys.length > 0 ? keys.map(function (key) { return stringifySafe(getByPath(item, key)); }).join('::') : stringifySafe(item);
+                var signature = keys.length > 0
+                    ? JSON.stringify(keys.map(function (key) { return stringifySafe(getByPath(item, key)); }))
+                    : stringifySafe(item);
                 if (!Object.hasOwn(seen, signature)) {
                     seen[signature] = true;
                     unique.push(item);
@@ -205,14 +238,20 @@ function applyPreprocess(data, config, metadata) {
                 var row = working[m];
                 var nestedValues = field ? getByPath(row, field) : row;
                 if (Array.isArray(nestedValues)) {
+                    if (flattened.length + nestedValues.length > MAX_FLATTENED_ROWS) {
+                        throw new Error('Flattened row count exceeds maximum limit of ' + MAX_FLATTENED_ROWS);
+                    }
                     for (var n = 0; n < nestedValues.length; n++) {
-                        var merged = deepClone(row);
+                        var merged = deepClone(row, 0, new WeakSet());
                         if (field) {
                             setByPath(merged, field, nestedValues[n]);
                         }
                         flattened.push(merged);
                     }
                 } else {
+                    if (flattened.length + 1 > MAX_FLATTENED_ROWS) {
+                        throw new Error('Flattened row count exceeds maximum limit of ' + MAX_FLATTENED_ROWS);
+                    }
                     flattened.push(row);
                 }
             }
@@ -225,6 +264,13 @@ function applyPreprocess(data, config, metadata) {
 }
 
 function runPipeline(data, steps, metadata) {
+    if (!Array.isArray(steps)) {
+        return data.slice();
+    }
+    if (steps.length > MAX_PIPELINE_STEPS) {
+        throw new Error('Pipeline step count exceeds maximum limit of ' + MAX_PIPELINE_STEPS);
+    }
+
     var current = data.slice();
     for (var i = 0; i < steps.length; i++) {
         var step = steps[i];
@@ -232,7 +278,7 @@ function runPipeline(data, steps, metadata) {
             continue;
         }
 
-        var type = (step.type || '').toLowerCase();
+        var type = String(step.type || '').toLowerCase();
         if (!type && step.transformRules) {
             type = 'transform';
         }
@@ -247,8 +293,8 @@ function runPipeline(data, steps, metadata) {
             current = applySort(current, step.by || step.fields || step);
         } else if (type === 'limit') {
             var count = typeof step.count === 'number' ? step.count : step.limit;
-            if (typeof count === 'number' && Array.isArray(current)) {
-                current = current.slice(0, count);
+            if (typeof count === 'number' && Number.isFinite(count) && Array.isArray(current)) {
+                current = current.slice(0, Math.max(0, Math.trunc(count)));
             }
         } else if (type === 'map') {
             current = applyTransform(current, { fields: step.fields || [] });
@@ -265,7 +311,7 @@ function applyTransform(data, rules) {
     }
 
     if (!rules) {
-        return data.map(function (item) { return deepClone(item); });
+        return data.map(function (item) { return deepClone(item, 0, new WeakSet()); });
     }
 
     if (Array.isArray(rules.fields)) {
@@ -295,7 +341,7 @@ function applyTransform(data, rules) {
         });
     }
 
-    return data.map(function (item) { return deepClone(item); });
+    return data.map(function (item) { return deepClone(item, 0, new WeakSet()); });
 }
 
 function buildTransformedRecord(item, fields, defaults) {
@@ -306,14 +352,14 @@ function buildTransformedRecord(item, fields, defaults) {
             continue;
         }
         var target = spec.to || spec.as || spec.name;
-        if (!target) {
+        if (typeof target !== 'string' || !target) {
             continue;
         }
         if (!isSafeKey(target)) {
             throw new Error('Unsafe transform target field: ' + target);
         }
         var value = resolveRuleValue(item, spec, target);
-        if ((value === undefined || value === null || value === '') && Object.prototype.hasOwnProperty.call(spec, 'default')) {
+        if ((value === undefined || value === null || value === '') && Object.hasOwn(spec, 'default')) {
             value = spec.default;
         }
         Object.defineProperty(output, target, {
@@ -329,7 +375,7 @@ function buildTransformedRecord(item, fields, defaults) {
         for (var j = 0; j < defaultKeys.length; j++) {
             var key = defaultKeys[j];
             if (!isSafeKey(key)) continue;
-            if (!Object.prototype.hasOwnProperty.call(output, key)) {
+            if (!Object.hasOwn(output, key)) {
                 Object.defineProperty(output, key, {
                     value: defaults[key],
                     enumerable: true,
@@ -390,7 +436,7 @@ function computeDynamicValue(item, config) {
         return undefined;
     }
 
-    var op = (config.op || config.operation || '').toLowerCase();
+    var op = String(config.op || config.operation || '').toLowerCase();
     if (op === 'concat') {
         var fields = Array.isArray(config.fields) ? config.fields : [];
         var parts = [];
@@ -451,7 +497,7 @@ function computeDynamicValue(item, config) {
     if (op === 'map' && isPlainObject(config.map)) {
         var keyValue = getByPath(item, config.field || config.path);
         var mapKey = stringifySafe(keyValue);
-        if (config.map.hasOwnProperty(mapKey)) {
+        if (isSafeKey(mapKey) && Object.hasOwn(config.map, mapKey)) {
             return config.map[mapKey];
         }
         return config.defaultValue;
@@ -476,7 +522,7 @@ function applyTypeConversion(value, type, descriptor) {
     if (targetType === 'number') {
         var numeric = toNumber(value);
         if (isNaN(numeric)) {
-            return descriptor.hasOwnProperty('defaultNumber') ? descriptor.defaultNumber : undefined;
+            return descriptor && Object.hasOwn(descriptor, 'defaultNumber') ? descriptor.defaultNumber : undefined;
         }
         return numeric;
     }
@@ -558,12 +604,15 @@ function applyValueTransforms(value, descriptor) {
         }
     }
 
-    if (descriptor.multiplier && typeof descriptor.multiplier === 'number' && typeof value === 'number') {
+    if (typeof descriptor.multiplier === 'number' && Number.isFinite(descriptor.multiplier) && typeof value === 'number') {
         value = value * descriptor.multiplier;
     }
 
-    if (descriptor.round && typeof value === 'number') {
-        var precision = typeof descriptor.round === 'number' ? descriptor.round : 0;
+    if (
+        (descriptor.round === true || (typeof descriptor.round === 'number' && Number.isFinite(descriptor.round))) &&
+        typeof value === 'number'
+    ) {
+        var precision = typeof descriptor.round === 'number' ? clampPrecision(descriptor.round) : 0;
         var factor = Math.pow(10, precision);
         value = Math.round(value * factor) / factor;
     }
@@ -580,6 +629,10 @@ function applyValueTransforms(value, descriptor) {
     return value;
 }
 
+function clampPrecision(value) {
+    return Math.min(Math.max(Math.trunc(value), 0), 15);
+}
+
 function applyFilters(data, rules) {
     if (!Array.isArray(data) || data.length === 0) {
         return [];
@@ -594,9 +647,14 @@ function applyFilters(data, rules) {
         return data.slice();
     }
 
+    var filterCache = {
+        regexes: new Map(),
+        sets: new WeakMap()
+    };
+
     return data.filter(function (item) {
         for (var i = 0; i < normalized.length; i++) {
-            if (!evaluateFilterRule(item, normalized[i])) {
+            if (!evaluateFilterRule(item, normalized[i], filterCache, 0, new WeakSet())) {
                 return false;
             }
         }
@@ -614,9 +672,10 @@ function normalizeFilterRules(rules) {
         var keys = Object.keys(rules);
         for (var i = 0; i < keys.length; i++) {
             var key = keys[i];
+            if (!isSafeKey(key)) continue;
             var value = rules[key];
-            if (isPlainObject(value) && value.hasOwnProperty('operator')) {
-                var clone = deepClone(value);
+            if (isPlainObject(value) && Object.hasOwn(value, 'operator')) {
+                var clone = deepClone(value, 0, new WeakSet());
                 clone.field = clone.field || key;
                 entries.push(clone);
             } else {
@@ -629,129 +688,233 @@ function normalizeFilterRules(rules) {
     return [];
 }
 
-function evaluateFilterRule(item, rule) {
+function compileSafeFilterRegex(pattern, rawFlags, cache) {
+    var source = typeof pattern === 'string' ? pattern : String(pattern);
+    if (source.length > MAX_REGEX_LENGTH) {
+        throw new Error('Filter regex exceeds maximum length of ' + MAX_REGEX_LENGTH);
+    }
+    if (isPotentiallyUnsafeRegex(source)) {
+        throw new Error('Filter regex contains unsafe nested quantifiers');
+    }
+    var flags = sanitizeRegexFlags(rawFlags === undefined ? 'i' : String(rawFlags));
+    var cacheKey = source + '\0' + flags;
+    if (cache && cache.regexes.has(cacheKey)) {
+        return cache.regexes.get(cacheKey);
+    }
+    var compiled = new RegExp(source, flags);
+    if (cache) {
+        cache.regexes.set(cacheKey, compiled);
+    }
+    return compiled;
+}
+
+function sanitizeRegexFlags(rawFlags) {
+    var allowed = '';
+    var seen = Object.create(null);
+    for (var i = 0; i < rawFlags.length; i++) {
+        var ch = rawFlags[i];
+        if ((ch === 'i' || ch === 'm' || ch === 's' || ch === 'u') && !seen[ch]) {
+            seen[ch] = true;
+            allowed += ch;
+        }
+    }
+    return allowed;
+}
+
+function isPotentiallyUnsafeRegex(pattern) {
+    // Detect nested quantifiers like (a+)+, ([a-z]*)*, (a|aa)+, (.+){2,}
+    var groupStack = [];
+    var inCharClass = false;
+    for (var i = 0; i < pattern.length; i++) {
+        var ch = pattern[i];
+        if (ch === '\\') {
+            i++;
+            continue;
+        }
+        if (inCharClass) {
+            if (ch === ']') inCharClass = false;
+            continue;
+        }
+        if (ch === '[') {
+            inCharClass = true;
+            continue;
+        }
+        if (ch === '(') {
+            groupStack.push({ hasQuantifier: false, hasAlternation: false });
+            continue;
+        }
+        if (ch === ')') {
+            var finished = groupStack.pop();
+            if (!finished) continue;
+            var next = pattern[i + 1];
+            var groupRepeated = next === '+' || next === '*' || next === '{';
+            if (groupRepeated && (finished.hasQuantifier || finished.hasAlternation)) {
+                return true;
+            }
+            if (groupStack.length > 0 && (finished.hasQuantifier || groupRepeated)) {
+                groupStack[groupStack.length - 1].hasQuantifier = true;
+            }
+            continue;
+        }
+        if (ch === '|' && groupStack.length > 0) {
+            groupStack[groupStack.length - 1].hasAlternation = true;
+            continue;
+        }
+        if ((ch === '+' || ch === '*' || ch === '{') && groupStack.length > 0) {
+            groupStack[groupStack.length - 1].hasQuantifier = true;
+        }
+    }
+    return false;
+}
+
+function evaluateFilterRule(item, rule, filterCache, depth, seenRules) {
+    if (depth > MAX_RECURSION_DEPTH) {
+        throw new Error('Filter rule nesting exceeds maximum depth of ' + MAX_RECURSION_DEPTH);
+    }
     if (!isPlainObject(rule)) {
         return true;
     }
-
-    if (Array.isArray(rule.any)) {
-        for (var i = 0; i < rule.any.length; i++) {
-            if (evaluateFilterRule(item, rule.any[i])) {
-                return true;
-            }
-        }
-        return false;
+    if (seenRules.has(rule)) {
+        throw new Error('Filter rules contain circular references');
     }
 
-    if (Array.isArray(rule.all)) {
-        for (var j = 0; j < rule.all.length; j++) {
-            if (!evaluateFilterRule(item, rule.all[j])) {
+    seenRules.add(rule);
+    try {
+        if (Array.isArray(rule.any)) {
+            for (var i = 0; i < rule.any.length; i++) {
+                if (evaluateFilterRule(item, rule.any[i], filterCache, depth + 1, seenRules)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (Array.isArray(rule.all)) {
+            for (var j = 0; j < rule.all.length; j++) {
+                if (!evaluateFilterRule(item, rule.all[j], filterCache, depth + 1, seenRules)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (rule.not) {
+            return !evaluateFilterRule(item, rule.not, filterCache, depth + 1, seenRules);
+        }
+
+        var field = rule.field || rule.key;
+        var operator = String(rule.operator || 'eq').toLowerCase();
+        var expected = rule.value;
+        var actual = getByPath(item, field);
+
+        if (operator === 'eq' || operator === '===' || operator === 'equals') {
+            return stringifySafe(actual) === stringifySafe(expected);
+        }
+
+        if (operator === 'neq' || operator === '!=' || operator === 'not_equals') {
+            return stringifySafe(actual) !== stringifySafe(expected);
+        }
+
+        if (operator === 'exists') {
+            return actual !== undefined && actual !== null;
+        }
+
+        if (operator === 'missing') {
+            return actual === undefined || actual === null;
+        }
+
+        if (operator === 'gt' || operator === 'greater_than') {
+            return toNumber(actual) > toNumber(expected);
+        }
+
+        if (operator === 'gte' || operator === 'greater_or_equal') {
+            return toNumber(actual) >= toNumber(expected);
+        }
+
+        if (operator === 'lt' || operator === 'less_than') {
+            return toNumber(actual) < toNumber(expected);
+        }
+
+        if (operator === 'lte' || operator === 'less_or_equal') {
+            return toNumber(actual) <= toNumber(expected);
+        }
+
+        if (operator === 'contains') {
+            if (typeof actual === 'string') {
+                return actual.indexOf(String(expected)) !== -1;
+            }
+            if (Array.isArray(actual)) {
+                return indexOfValue(actual, expected) !== -1;
+            }
+            return false;
+        }
+
+        if (operator === 'not_contains') {
+            return !evaluateFilterRule(item, { field: field, operator: 'contains', value: expected }, filterCache, depth + 1, seenRules);
+        }
+
+        if (operator === 'starts_with') {
+            return typeof actual === 'string' && actual.startsWith(String(expected));
+        }
+
+        if (operator === 'ends_with') {
+            return typeof actual === 'string' && actual.endsWith(String(expected));
+        }
+
+        if (operator === 'in') {
+            var list = Array.isArray(expected) ? expected : [expected];
+            if (filterCache && Array.isArray(expected)) {
+                var valueSet = filterCache.sets.get(expected);
+                if (!valueSet) {
+                    valueSet = new Set();
+                    for (var idx = 0; idx < list.length; idx++) {
+                        valueSet.add(stringifySafe(list[idx]));
+                    }
+                    filterCache.sets.set(expected, valueSet);
+                }
+                return valueSet.has(stringifySafe(actual));
+            }
+            return indexOfValue(list, actual) !== -1;
+        }
+
+        if (operator === 'not_in') {
+            return !evaluateFilterRule(item, { field: field, operator: 'in', value: expected }, filterCache, depth + 1, seenRules);
+        }
+
+        if (operator === 'between') {
+            var min = rule.min !== undefined ? rule.min : (Array.isArray(expected) ? expected[0] : undefined);
+            var max = rule.max !== undefined ? rule.max : (Array.isArray(expected) ? expected[1] : undefined);
+            var numeric = toNumber(actual);
+            if (isNaN(numeric)) {
                 return false;
             }
+            if (min !== undefined) {
+                var minNum = toNumber(min);
+                if (isNaN(minNum) || numeric < minNum) {
+                    return false;
+                }
+            }
+            if (max !== undefined) {
+                var maxNum = toNumber(max);
+                if (isNaN(maxNum) || numeric > maxNum) {
+                    return false;
+                }
+            }
+            return true;
         }
-        return true;
-    }
 
-    if (rule.not) {
-        return !evaluateFilterRule(item, rule.not);
-    }
-
-    var field = rule.field || rule.key;
-    var operator = (rule.operator || 'eq').toLowerCase();
-    var expected = rule.value;
-    var actual = getByPath(item, field);
-
-    if (operator === 'eq' || operator === '===' || operator === 'equals') {
-        return stringifySafe(actual) === stringifySafe(expected);
-    }
-
-    if (operator === 'neq' || operator === '!=' || operator === 'not_equals') {
-        return stringifySafe(actual) !== stringifySafe(expected);
-    }
-
-    if (operator === 'exists') {
-        return actual !== undefined && actual !== null;
-    }
-
-    if (operator === 'missing') {
-        return actual === undefined || actual === null;
-    }
-
-    if (operator === 'gt' || operator === 'greater_than') {
-        return toNumber(actual) > toNumber(expected);
-    }
-
-    if (operator === 'gte' || operator === 'greater_or_equal') {
-        return toNumber(actual) >= toNumber(expected);
-    }
-
-    if (operator === 'lt' || operator === 'less_than') {
-        return toNumber(actual) < toNumber(expected);
-    }
-
-    if (operator === 'lte' || operator === 'less_or_equal') {
-        return toNumber(actual) <= toNumber(expected);
-    }
-
-    if (operator === 'contains') {
-        if (typeof actual === 'string') {
-            return actual.indexOf(String(expected)) !== -1;
-        }
-        if (Array.isArray(actual)) {
-            return indexOfValue(actual, expected) !== -1;
-        }
-        return false;
-    }
-
-    if (operator === 'not_contains') {
-        return !evaluateFilterRule(item, { field: field, operator: 'contains', value: expected });
-    }
-
-    if (operator === 'starts_with') {
-        return typeof actual === 'string' && actual.indexOf(String(expected)) === 0;
-    }
-
-    if (operator === 'ends_with') {
-        if (typeof actual !== 'string') {
-            return false;
-        }
-        var suffix = String(expected);
-        return actual.slice(-suffix.length) === suffix;
-    }
-
-    if (operator === 'in') {
-        var list = Array.isArray(expected) ? expected : [expected];
-        return indexOfValue(list, actual) !== -1;
-    }
-
-    if (operator === 'not_in') {
-        return !evaluateFilterRule(item, { field: field, operator: 'in', value: expected });
-    }
-
-    if (operator === 'between') {
-        var min = rule.min !== undefined ? rule.min : (Array.isArray(expected) ? expected[0] : undefined);
-        var max = rule.max !== undefined ? rule.max : (Array.isArray(expected) ? expected[1] : undefined);
-        var numeric = toNumber(actual);
-        if (min !== undefined && numeric < toNumber(min)) {
-            return false;
-        }
-        if (max !== undefined && numeric > toNumber(max)) {
-            return false;
-        }
-        return true;
-    }
-
-    if (operator === 'regex' || operator === 'matches') {
-        try {
-            var pattern = typeof expected === 'string' ? expected : String(expected);
-            var regex = new RegExp(pattern, rule.flags || 'i');
+        if (operator === 'regex' || operator === 'matches') {
+            if (actual === null || actual === undefined) {
+                return false;
+            }
+            var regex = compileSafeFilterRegex(expected, rule.flags, filterCache);
             return regex.test(String(actual));
-        } catch (err) {
-            return false;
         }
-    }
 
-    return true;
+        return true;
+    } finally {
+        seenRules.delete(rule);
+    }
 }
 
 function applyAggregations(data, rules) {
@@ -771,13 +934,16 @@ function applyAggregations(data, rules) {
     var groups = Object.create(null);
     for (var i = 0; i < data.length; i++) {
         var row = data[i];
+        var keyValues = [];
         var keyParts = [];
         for (var g = 0; g < config.groupBy.length; g++) {
-            keyParts.push(stringifySafe(getByPath(row, config.groupBy[g])));
+            var rawKeyVal = getByPath(row, config.groupBy[g]);
+            keyValues.push(rawKeyVal);
+            keyParts.push(typeof rawKeyVal + ':' + stringifySafe(rawKeyVal));
         }
-        var signature = keyParts.join('::');
+        var signature = JSON.stringify(keyParts);
         if (!Object.hasOwn(groups, signature)) {
-            groups[signature] = { rows: [], keyParts: keyParts };
+            groups[signature] = { rows: [], keyValues: keyValues };
         }
         groups[signature].rows.push(row);
     }
@@ -789,8 +955,9 @@ function applyAggregations(data, rules) {
         var record = Object.create(null);
         for (var idx = 0; idx < config.groupBy.length; idx++) {
             var groupField = config.groupBy[idx];
-            if (!isSafeKey(groupField)) continue;
-            record[groupField] = parsePossibleNumber(group.keyParts[idx]);
+            if (typeof groupField !== 'string' || !isSafeKey(groupField)) continue;
+            var groupVal = group.keyValues[idx];
+            record[groupField] = groupVal === undefined ? '' : groupVal;
         }
         var metricsResult = computeAggregateForGroup(group.rows, config.metrics);
         mergeObjects(record, metricsResult);
@@ -833,10 +1000,12 @@ function normalizeAggregationRules(rules) {
         }
         var keys = Object.keys(rules);
         for (var k = 0; k < keys.length; k++) {
-            if (keys[k] === 'groupBy' || keys[k] === 'sort' || keys[k] === 'type') {
+            var key = keys[k];
+            if (key === 'groupBy' || key === 'sort' || key === 'type' || key === 'metrics') {
                 continue;
             }
-            var metricDescriptor = normalizeMetric(rules[keys[k]], keys[k]);
+            if (!isSafeKey(key)) continue;
+            var metricDescriptor = normalizeMetric(rules[key], key);
             if (metricDescriptor) {
                 config.metrics.push(metricDescriptor);
             }
@@ -867,14 +1036,13 @@ function normalizeMetric(metric, fallbackName) {
     }
 
     if (isPlainObject(metric)) {
-        var descriptor = {
-            op: (metric.op || metric.operator || 'count').toLowerCase(),
+        return {
+            op: String(metric.op || metric.operator || 'count').toLowerCase(),
             field: metric.field || metric.path,
             as: metric.as || metric.name || fallbackName || metric.op,
             precision: metric.precision,
             multiplier: metric.multiplier
         };
-        return descriptor;
     }
 
     return null;
@@ -896,15 +1064,15 @@ function computeAggregateForGroup(rows, metrics) {
         }
 
         var computed = computeMetric(op, values, rows.length);
-        if (typeof metric.multiplier === 'number' && typeof computed === 'number') {
+        if (typeof metric.multiplier === 'number' && Number.isFinite(metric.multiplier) && typeof computed === 'number') {
             computed = computed * metric.multiplier;
         }
-        if (typeof metric.precision === 'number' && typeof computed === 'number') {
-            var factor = Math.pow(10, metric.precision);
+        if (typeof metric.precision === 'number' && Number.isFinite(metric.precision) && typeof computed === 'number') {
+            var factor = Math.pow(10, clampPrecision(metric.precision));
             computed = Math.round(computed * factor) / factor;
         }
         var metricKey = metric.as || op;
-        if (!isSafeKey(metricKey)) continue;
+        if (typeof metricKey !== 'string' || !isSafeKey(metricKey)) continue;
         result[metricKey] = computed;
     }
 
@@ -912,7 +1080,7 @@ function computeAggregateForGroup(rows, metrics) {
 }
 
 function computeMetric(op, values, totalCount) {
-    var operation = (op || 'count').toLowerCase();
+    var operation = String(op || 'count').toLowerCase();
 
     if (operation === 'count') {
         return totalCount;
@@ -922,7 +1090,7 @@ function computeMetric(op, values, totalCount) {
         var seen = Object.create(null);
         var unique = 0;
         for (var i = 0; i < values.length; i++) {
-            var key = stringifySafe(values[i]);
+            var key = typeof values[i] + ':' + stringifySafe(values[i]);
             if (!Object.hasOwn(seen, key)) {
                 seen[key] = true;
                 unique++;
@@ -943,17 +1111,12 @@ function computeMetric(op, values, totalCount) {
         return null;
     }
 
-    if (operation === 'sum') {
+    if (operation === 'sum' || operation === 'avg' || operation === 'average') {
         var total = 0;
         for (var k = 0; k < numeric.length; k++) {
             total += numeric[k];
         }
-        return total;
-    }
-
-    if (operation === 'avg' || operation === 'average') {
-        var sum = computeMetric('sum', numeric, numeric.length);
-        return sum / numeric.length;
+        return operation === 'sum' ? total : total / numeric.length;
     }
 
     if (operation === 'min') {
@@ -1000,7 +1163,10 @@ function applySort(data, sortConfig) {
         if (typeof rule === 'string') {
             normalized.push({ field: rule, direction: 'asc' });
         } else if (isPlainObject(rule)) {
-            normalized.push({ field: rule.field || rule.by, direction: (rule.direction || rule.order || 'asc').toLowerCase() });
+            normalized.push({
+                field: rule.field || rule.by,
+                direction: String(rule.direction || rule.order || 'asc').toLowerCase()
+            });
         }
     }
 
@@ -1014,13 +1180,9 @@ function applySort(data, sortConfig) {
             var spec = normalized[idx];
             var left = getByPath(a, spec.field);
             var right = getByPath(b, spec.field);
-            var lhs = stringifySortable(left);
-            var rhs = stringifySortable(right);
-            if (lhs < rhs) {
-                return spec.direction === 'desc' ? 1 : -1;
-            }
-            if (lhs > rhs) {
-                return spec.direction === 'desc' ? -1 : 1;
+            var cmp = compareValues(left, right);
+            if (cmp !== 0) {
+                return spec.direction === 'desc' ? -cmp : cmp;
             }
         }
         return 0;
@@ -1029,8 +1191,26 @@ function applySort(data, sortConfig) {
     return sorted;
 }
 
+function compareValues(left, right) {
+    if (typeof left === 'number' && typeof right === 'number' && !isNaN(left) && !isNaN(right)) {
+        return left < right ? -1 : (left > right ? 1 : 0);
+    }
+    if (left instanceof Date && right instanceof Date) {
+        var lt = left.getTime();
+        var rt = right.getTime();
+        if (!isNaN(lt) && !isNaN(rt)) {
+            return lt < rt ? -1 : (lt > rt ? 1 : 0);
+        }
+    }
+    var lhs = stringifySortable(left);
+    var rhs = stringifySortable(right);
+    if (lhs < rhs) return -1;
+    if (lhs > rhs) return 1;
+    return 0;
+}
+
 function inferFields(data) {
-    var set = {};
+    var set = Object.create(null);
     for (var i = 0; i < data.length; i++) {
         var item = data[i];
         if (!isPlainObject(item)) {
@@ -1038,7 +1218,10 @@ function inferFields(data) {
         }
         var keys = Object.keys(item);
         for (var k = 0; k < keys.length; k++) {
-            set[keys[k]] = true;
+            var key = keys[k];
+            if (isSafeKey(key)) {
+                set[key] = true;
+            }
         }
     }
     return Object.keys(set);
@@ -1047,12 +1230,12 @@ function inferFields(data) {
 function interpolateTemplate(template, item) {
     return String(template).replace(/\{\{\s*([^}\s]+)\s*\}\}/g, function (_, path) {
         var value = getByPath(item, path);
-        return value === undefined || value === null ? '' : value;
+        return value === undefined || value === null ? '' : String(value);
     });
 }
 
 function getByPath(obj, path) {
-    if (!path || obj === null || obj === undefined) {
+    if (typeof path !== 'string' || !path || obj === null || obj === undefined) {
         return undefined;
     }
 
@@ -1064,6 +1247,9 @@ function getByPath(obj, path) {
     }
 
     var segments = path.split('.');
+    if (segments.length > MAX_RECURSION_DEPTH) {
+        throw new Error('Field path depth exceeds maximum limit of ' + MAX_RECURSION_DEPTH);
+    }
     var current = obj;
     for (var i = 0; i < segments.length; i++) {
         var seg = segments[i];
@@ -1080,17 +1266,20 @@ function isSafeKey(key) {
 }
 
 function setByPath(obj, path, value) {
-    if (!path) {
+    if (typeof path !== 'string' || !path) {
         return;
     }
     var segments = path.split('.');
+    if (segments.length > MAX_RECURSION_DEPTH) {
+        throw new Error('Field path depth exceeds maximum limit of ' + MAX_RECURSION_DEPTH);
+    }
     var current = obj;
     for (var i = 0; i < segments.length - 1; i++) {
         var key = segments[i];
         if (!isSafeKey(key)) {
             throw new Error('Unsafe path key: ' + key);
         }
-        if (!Object.prototype.hasOwnProperty.call(current, key) || !current[key] || typeof current[key] !== 'object') {
+        if (!Object.hasOwn(current, key) || !current[key] || typeof current[key] !== 'object') {
             Object.defineProperty(current, key, { value: {}, enumerable: true, writable: true, configurable: true });
         }
         current = current[key];
@@ -1102,45 +1291,97 @@ function setByPath(obj, path, value) {
     Object.defineProperty(current, lastKey, { value: value, enumerable: true, writable: true, configurable: true });
 }
 
-function deepClone(value) {
+function deepClone(value, depth, seen) {
+    if (depth > MAX_RECURSION_DEPTH) {
+        throw new Error('Data nesting exceeds maximum depth of ' + MAX_RECURSION_DEPTH);
+    }
     if (Array.isArray(value)) {
-        return value.map(function (item) { return deepClone(item); });
+        if (seen.has(value)) {
+            throw new Error('Input contains circular references');
+        }
+        seen.add(value);
+        try {
+            var arrClone = new Array(value.length);
+            for (var a = 0; a < value.length; a++) {
+                arrClone[a] = deepClone(value[a], depth + 1, seen);
+            }
+            return arrClone;
+        } finally {
+            seen.delete(value);
+        }
     }
     if (isPlainObject(value)) {
-        var clone = {};
-        var keys = Object.keys(value);
-        for (var i = 0; i < keys.length; i++) {
-            var key = keys[i];
-            if (!isSafeKey(key)) continue;
-            Object.defineProperty(clone, key, { value: deepClone(value[key]), enumerable: true, writable: true, configurable: true });
+        if (seen.has(value)) {
+            throw new Error('Input contains circular references');
         }
-        return clone;
+        seen.add(value);
+        try {
+            var clone = {};
+            var keys = Object.keys(value);
+            for (var i = 0; i < keys.length; i++) {
+                var key = keys[i];
+                if (!isSafeKey(key)) continue;
+                Object.defineProperty(clone, key, {
+                    value: deepClone(value[key], depth + 1, seen),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+            }
+            return clone;
+        } finally {
+            seen.delete(value);
+        }
     }
     return value;
 }
 
-function deepMerge(target, source) {
-    var output = deepClone(target);
+function deepMerge(target, source, depth, seen) {
+    if (depth > MAX_RECURSION_DEPTH) {
+        throw new Error('Options nesting exceeds maximum depth of ' + MAX_RECURSION_DEPTH);
+    }
+    var output = deepClone(target, depth, new WeakSet());
     if (!isPlainObject(source)) {
         return output;
     }
-
-    var keys = Object.keys(source);
-    for (var i = 0; i < keys.length; i++) {
-        var key = keys[i];
-        if (!isSafeKey(key)) continue;
-        var sourceValue = source[key];
-        if (isPlainObject(sourceValue)) {
-            var baseTarget = Object.prototype.hasOwnProperty.call(output, key) ? output[key] : {};
-            Object.defineProperty(output, key, { value: deepMerge(baseTarget, sourceValue), enumerable: true, writable: true, configurable: true });
-        } else if (Array.isArray(sourceValue)) {
-            Object.defineProperty(output, key, { value: sourceValue.slice(), enumerable: true, writable: true, configurable: true });
-        } else {
-            Object.defineProperty(output, key, { value: sourceValue, enumerable: true, writable: true, configurable: true });
-        }
+    if (seen.has(source)) {
+        throw new Error('Options contain circular references');
     }
-
-    return output;
+    seen.add(source);
+    try {
+        var keys = Object.keys(source);
+        for (var i = 0; i < keys.length; i++) {
+            var key = keys[i];
+            if (!isSafeKey(key)) continue;
+            var sourceValue = source[key];
+            if (isPlainObject(sourceValue)) {
+                var baseTarget = Object.hasOwn(output, key) && isPlainObject(output[key]) ? output[key] : {};
+                Object.defineProperty(output, key, {
+                    value: deepMerge(baseTarget, sourceValue, depth + 1, seen),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+            } else if (Array.isArray(sourceValue)) {
+                Object.defineProperty(output, key, {
+                    value: deepClone(sourceValue, depth + 1, seen),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+            } else {
+                Object.defineProperty(output, key, {
+                    value: sourceValue,
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+            }
+        }
+        return output;
+    } finally {
+        seen.delete(source);
+    }
 }
 
 function mergeObjects(target, source) {
@@ -1153,7 +1394,11 @@ function mergeObjects(target, source) {
 }
 
 function isPlainObject(value) {
-    return Object.prototype.toString.call(value) === '[object Object]';
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        return false;
+    }
+    var proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
 }
 
 function stringifySafe(value) {
@@ -1178,7 +1423,7 @@ function stringifySortable(value) {
         return '';
     }
     if (value instanceof Date) {
-        return value.toISOString();
+        return isNaN(value.getTime()) ? '' : value.toISOString();
     }
     if (typeof value === 'number') {
         return String(value);
@@ -1190,24 +1435,22 @@ function stringifySortable(value) {
 }
 
 function toNumber(value) {
-    if (value === null || value === undefined) {
+    if (value === null || value === undefined || value === '') {
         return NaN;
     }
     if (typeof value === 'number') {
-        return value;
+        return Number.isFinite(value) ? value : NaN;
     }
     if (typeof value === 'boolean') {
         return value ? 1 : 0;
     }
-    var parsed = parseFloat(String(value));
-    return isNaN(parsed) ? NaN : parsed;
-}
-
-function parsePossibleNumber(value) {
-    if (typeof value === 'string' && value !== '' && !isNaN(value)) {
-        return Number(value);
+    if (typeof value === 'string') {
+        var trimmed = value.trim();
+        if (!trimmed) return NaN;
+        var parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? parsed : NaN;
     }
-    return value;
+    return NaN;
 }
 
 function indexOfValue(list, value) {
@@ -1220,7 +1463,7 @@ function indexOfValue(list, value) {
     return -1;
 }
 
-if (typeof module !== "undefined") {
+if (typeof module !== 'undefined') {
   module.exports = { execute };
 }
 execute;

@@ -11,6 +11,8 @@ const PACKAGE_VERSION = '0.1.1';
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_TIMEOUT_MS = 120000;
 const MAX_PROVIDER_NORMALIZATION_PASSES = 4;
+const MAX_JSON_DEPTH = 64;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 const CONTROLLED_SLACK_ERRORS = new WeakSet();
 const INPUT_FIELDS = new Set(['text', 'blocks', 'attachments']);
 const OPTION_FIELDS = new Set([
@@ -22,7 +24,8 @@ const OPTION_FIELDS = new Set([
   'iconUrl',
   'linkNames',
   'mrkdwn',
-  'timeoutMs'
+  'timeoutMs',
+  'allowPrivateHosts'
 ]);
 
 async function execute(input, options = {}, context = {}) {
@@ -108,10 +111,11 @@ async function execute(input, options = {}, context = {}) {
 
 function buildConfig(input, options, secrets) {
   const task = normalizeInput(input);
+  const allowPrivateHosts = optionalBoolean(options, 'allowPrivateHosts', false);
   const webhookValue = Object.hasOwn(options, 'webhookUrl')
     ? options.webhookUrl
     : secrets.SLACK_WEBHOOK_URL;
-  const webhookUrl = normalizeWebhookUrl(webhookValue);
+  const webhookUrl = normalizeWebhookUrl(webhookValue, allowPrivateHosts);
 
   const threadTs = optionalNonEmptyString(options, 'threadTs');
   const channel = optionalNonEmptyString(options, 'channel');
@@ -132,7 +136,7 @@ function buildConfig(input, options, secrets) {
     : explicitIconUrl
       ? undefined
       : ':robot_face:';
-  const iconUrl = explicitIconUrl ? options.iconUrl : undefined;
+  const iconUrl = explicitIconUrl ? normalizeIconUrl(options.iconUrl) : undefined;
   const linkNames = optionalBoolean(options, 'linkNames', true);
   const mrkdwn = optionalBoolean(options, 'mrkdwn', true);
   const timeoutMs = normalizeTimeout(options);
@@ -151,6 +155,22 @@ function buildConfig(input, options, secrets) {
     mrkdwn,
     timeoutMs
   };
+}
+
+function normalizeIconUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    throw slackError('iconUrl must be a valid HTTP or HTTPS URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw slackError('iconUrl must use HTTP or HTTPS');
+  }
+  if (parsed.username || parsed.password) {
+    throw slackError('iconUrl must not include credentials');
+  }
+  return value;
 }
 
 function normalizeInput(input) {
@@ -178,7 +198,7 @@ function normalizeInput(input) {
   }
 
   const hasRichContent = task.blocks !== undefined || task.attachments !== undefined;
-  if ((!hasRichContent && (task.text === undefined || task.text.trim().length === 0))) {
+  if (!hasRichContent && (task.text === undefined || task.text.trim().length === 0)) {
     throw slackError('Slack task content requires non-blank text, blocks, or attachments');
   }
 
@@ -186,7 +206,7 @@ function normalizeInput(input) {
 }
 
 function cloneRichContentArray(value, field) {
-  const clone = cloneJsonData(value, field, new WeakSet());
+  const clone = cloneJsonData(value, field, new WeakSet(), 0);
   if (!Array.isArray(clone) || clone.length === 0) {
     throw slackError(`${field} must be a non-empty array of plain objects`);
   }
@@ -254,7 +274,10 @@ function isPlainObject(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
-function cloneJsonData(value, path, activeObjects) {
+function cloneJsonData(value, path, activeObjects, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) {
+    throw slackError(`${path} exceeds maximum nesting depth of ${MAX_JSON_DEPTH}`);
+  }
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
     return value;
   }
@@ -277,7 +300,7 @@ function cloneJsonData(value, path, activeObjects) {
     }
     activeObjects.add(value);
     try {
-      return cloneJsonArray(value, path, activeObjects);
+      return cloneJsonArray(value, path, activeObjects, depth + 1);
     } finally {
       activeObjects.delete(value);
     }
@@ -288,13 +311,13 @@ function cloneJsonData(value, path, activeObjects) {
   }
   activeObjects.add(value);
   try {
-    return cloneJsonObject(value, path, activeObjects);
+    return cloneJsonObject(value, path, activeObjects, depth + 1);
   } finally {
     activeObjects.delete(value);
   }
 }
 
-function cloneJsonArray(value, path, activeObjects) {
+function cloneJsonArray(value, path, activeObjects, depth) {
   const descriptors = new Map();
   let length;
 
@@ -328,12 +351,12 @@ function cloneJsonArray(value, path, activeObjects) {
     if (!descriptor) {
       throw slackError(`${path} arrays must not contain holes`);
     }
-    clone[index] = cloneJsonData(descriptor.value, `${path}[${index}]`, activeObjects);
+    clone[index] = cloneJsonData(descriptor.value, `${path}[${index}]`, activeObjects, depth);
   }
   return clone;
 }
 
-function cloneJsonObject(value, path, activeObjects) {
+function cloneJsonObject(value, path, activeObjects, depth) {
   const clone = Object.create(null);
 
   for (const field of Reflect.ownKeys(value)) {
@@ -353,7 +376,7 @@ function cloneJsonObject(value, path, activeObjects) {
     defineJsonProperty(
       clone,
       field,
-      cloneJsonData(descriptor.value, path, activeObjects)
+      cloneJsonData(descriptor.value, path, activeObjects, depth)
     );
   }
   return clone;
@@ -402,7 +425,7 @@ function normalizeTimeout(options) {
   return Math.min(timeoutMs, MAX_TIMEOUT_MS);
 }
 
-function normalizeWebhookUrl(value) {
+function normalizeWebhookUrl(value, allowPrivateHosts = false) {
   if (value === undefined) {
     throw slackError('webhookUrl is required');
   }
@@ -426,6 +449,9 @@ function normalizeWebhookUrl(value) {
   if (parsed.search || parsed.hash) {
     throw slackError('webhookUrl must not include a query or fragment');
   }
+  if (!allowPrivateHosts && isBlockedSlackHost(parsed.hostname)) {
+    throw slackError('webhookUrl host is not permitted');
+  }
 
   const normalizedPath = parsed.pathname.replace(/\/+$/, '');
   if (!normalizedPath || normalizedPath === '/') {
@@ -433,6 +459,102 @@ function normalizeWebhookUrl(value) {
   }
 
   return `${parsed.origin}${normalizedPath}`;
+}
+
+function isBlockedSlackHost(hostname) {
+  const raw = String(hostname || '').trim().toLowerCase();
+  if (raw === 'localhost' || raw === '127.0.0.1' || raw === '[::1]' || raw === '::1') {
+    return false;
+  }
+  return isPrivateOrLocalHost(raw);
+}
+
+function isPrivateOrLocalIpv4(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function isPrivateOrLocalHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === 'local' ||
+    host === 'internal' ||
+    host === 'localdomain' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain')
+  ) {
+    return true;
+  }
+  if (host.includes(':')) {
+    const clean = host.split('%')[0];
+    const hextets = parseIpv6Hextets(clean);
+    if (!hextets) return true;
+    const allZero = hextets.every(part => part === 0);
+    const isLoopback = hextets.slice(0, 7).every(part => part === 0) && hextets[7] === 1;
+    if (allZero || isLoopback) return true;
+    if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    if (hextets.slice(0, 6).every(part => part === 0)) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets.slice(2, 6).every(part => part === 0)) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    return false;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4) return false;
+  const [, a, b, c, d] = ipv4.map(Number);
+  if ([a, b, c, d].some(octet => octet < 0 || octet > 255)) return true;
+  return isPrivateOrLocalIpv4(a, b);
+}
+
+function parseIpv6Hextets(address) {
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = part => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (!token) return null;
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = token.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (!v4) return null;
+        const octets = v4.slice(1).map(Number);
+        if (octets.some(o => o < 0 || o > 255)) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
 }
 
 function extractMetadataWebhook(options, secrets) {
@@ -445,7 +567,8 @@ function extractMetadataWebhook(options, secrets) {
     }
 
     if (value === undefined) return null;
-    return maskWebhookUrl(normalizeWebhookUrl(value));
+    const allowPrivateHosts = Boolean(options && Object.hasOwn(options, 'allowPrivateHosts') && options.allowPrivateHosts === true);
+    return maskWebhookUrl(normalizeWebhookUrl(value, allowPrivateHosts));
   } catch {
     return null;
   }
@@ -470,17 +593,29 @@ function buildSlackPayload(config) {
 
 async function sendSlackMessage(config, payload) {
   ensureFetch();
-  const controller = new AbortController();
+  const runtimeOp = hasRuntimeHttpOp();
+  const controller = runtimeOp ? null : new AbortController();
   let timedOut = false;
-  const timeoutId = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, config.timeoutMs);
+  const timeoutId = runtimeOp
+    ? null
+    : setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, config.timeoutMs);
   const startedAt = Date.now();
 
   try {
-    const response = await postSlackJson(config.webhookUrl, payload, config.timeoutMs, controller.signal);
-    const body = await readBoundedSlackText(response, 1024 * 1024);
+    const response = await postSlackJson(
+      config.webhookUrl,
+      payload,
+      config.timeoutMs,
+      controller ? controller.signal : undefined
+    );
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      await cancelBodyQuietly(response);
+      throw slackError('Slack request failed', { retriable: true });
+    }
+    const body = await readBoundedSlackText(response, MAX_RESPONSE_BYTES);
     const responseTimeMs = Date.now() - startedAt;
 
     if (!response.ok || body.trim().toLowerCase() !== 'ok') {
@@ -490,7 +625,7 @@ async function sendSlackMessage(config, payload) {
     return { status: response.status, responseTimeMs };
   } catch (error) {
     if (isSlackError(error)) throw error;
-    if (timedOut || controller.signal.aborted) {
+    if (timedOut || controller?.signal?.aborted) {
       throw slackError('Slack request timed out', {
         retriable: true,
         details: { timeoutMs: config.timeoutMs }
@@ -498,11 +633,52 @@ async function sendSlackMessage(config, payload) {
     }
     throw slackError('Slack request failed', { retriable: true });
   } finally {
-    clearTimeout(timeoutId);
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
   }
 }
 
+async function cancelBodyQuietly(response) {
+  if (response?.body && typeof response.body.cancel === 'function') {
+    try { await response.body.cancel(); } catch {}
+  }
+}
+
+function toUint8Array(value) {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(value);
+}
+
+function bytesToLatin1(bytes) {
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize)));
+  }
+  return parts.join('');
+}
+
+function utf8ByteLength(text) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.byteLength(text, 'utf8');
+  }
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length * 3;
+}
+
 async function readBoundedSlackText(response, maxBytes) {
+  const contentLength = Number(response.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await cancelBodyQuietly(response);
+    throw slackError('Slack response exceeded maximum size limit', {
+      status: response.status,
+      retriable: false
+    });
+  }
   if (response?.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
@@ -513,14 +689,15 @@ async function readBoundedSlackText(response, maxBytes) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
-        if (total + value.byteLength > maxBytes) {
+        const chunk = toUint8Array(value);
+        if (total + chunk.byteLength > maxBytes) {
           throw slackError('Slack response exceeded maximum size limit', {
             status: response.status,
             retriable: false
           });
         }
-        out += decoder ? decoder.decode(value, { stream: true }) : String.fromCharCode(...value);
-        total += value.byteLength;
+        out += decoder ? decoder.decode(chunk, { stream: true }) : bytesToLatin1(chunk);
+        total += chunk.byteLength;
       }
     } finally {
       try { await reader.cancel(); } catch {}
@@ -529,7 +706,7 @@ async function readBoundedSlackText(response, maxBytes) {
     return out;
   }
   const text = await response.text();
-  if (typeof text === 'string' && text.length > maxBytes) {
+  if (typeof text === 'string' && utf8ByteLength(text) > maxBytes) {
     throw slackError('Slack response exceeded maximum size limit', {
       status: response.status,
       retriable: false
@@ -550,7 +727,7 @@ async function postSlackJson(url, payload, timeoutMs, signal) {
         body,
         redirect: 'manual',
         timeoutMs,
-        maxResponseBytes: 1024 * 1024
+        maxResponseBytes: MAX_RESPONSE_BYTES
       });
     } catch (error) {
       if (isRuntimeTimeoutError(error)) {
@@ -590,9 +767,46 @@ function hasRuntimeHttpOp() {
   return typeof globalThis.Deno?.core?.ops?.op_http_request === 'function';
 }
 
+function base64CharValue(code) {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 43) return 62;
+  if (code === 47) return 63;
+  return -1;
+}
+
+function isCanonicalBase64(value) {
+  if (typeof value !== 'string') return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  let pad = 0;
+  if (value.charCodeAt(len - 1) === 61) {
+    pad = 1;
+    if (value.charCodeAt(len - 2) === 61) pad = 2;
+  }
+  const dataEnd = len - pad;
+  for (let i = 0; i < dataEnd; i += 1) {
+    if (base64CharValue(value.charCodeAt(i)) < 0) return false;
+  }
+  if (pad === 1) {
+    if ((base64CharValue(value.charCodeAt(len - 2)) & 0x03) !== 0) return false;
+  } else if (pad === 2) {
+    if ((base64CharValue(value.charCodeAt(len - 3)) & 0x0f) !== 0) return false;
+  }
+  return true;
+}
+
 function decodeRuntimeBodyUtf8(raw) {
   if (typeof raw?.body === 'string') return raw.body;
   if (typeof raw?.bodyBase64 !== 'string' || !raw.bodyBase64) return '';
+  if (!isCanonicalBase64(raw.bodyBase64)) {
+    throw slackError('Slack response encoding is invalid', { retriable: false });
+  }
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(raw.bodyBase64, 'base64').toString('utf8');
+  }
   const binary = atob(raw.bodyBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);

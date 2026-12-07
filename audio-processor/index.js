@@ -7,6 +7,11 @@
  */
 
 const PACKAGE_VERSION = '0.1.2';
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_TEXT_RESPONSE_BYTES = 5 * 1024 * 1024;
+const MAX_ERROR_BYTES = 16 * 1024;
+const MAX_ERROR_MESSAGE_LENGTH = 2000;
+const RETRYABLE_GET_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 /**
  * @param {Object} input
@@ -23,9 +28,6 @@ const PACKAGE_VERSION = '0.1.2';
  * @param {Object} context
  * @returns {Object}
  */
-const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
-const MAX_TEXT_RESPONSE_BYTES = 5 * 1024 * 1024;
-
 async function execute(input = {}, options = {}, context = {}) {
   let activeApiKey = '';
   try {
@@ -34,7 +36,7 @@ async function execute(input = {}, options = {}, context = {}) {
     const safeContext = context && typeof context === 'object' && !Array.isArray(context) ? context : {};
     const task = safeInput.task || safeOptions.task || 'transcribe';
     const provider =
-      safeInput.provider || safeOptions.provider || (task === 'generate' ? 'openai' : 'whisper');
+      safeOptions.provider || safeInput.provider || (task === 'generate' ? 'openai' : 'whisper');
     const apiKey = resolveProviderApiKey(provider, safeOptions, safeContext);
     activeApiKey = apiKey;
 
@@ -69,9 +71,7 @@ async function execute(input = {}, options = {}, context = {}) {
       }
     };
   } catch (error) {
-    const rawMsg = error?.message || 'Audio processing failed';
-    let safeMsg = activeApiKey ? rawMsg.split(activeApiKey).join('[redacted]') : rawMsg;
-    safeMsg = safeMsg.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[redacted-url]');
+    const safeMsg = sanitizeErrorMessage(error?.message || 'Audio processing failed', activeApiKey);
     return {
       success: false,
       error: {
@@ -94,22 +94,28 @@ function resolveProviderApiKey(provider, options = {}, context = {}) {
     ? secrets.GEMINI_API_KEY || secrets.GOOGLE_API_KEY
     : secrets.OPENAI_API_KEY;
   const apiKey = options.apiKey || options.api_key || fromSecrets;
-  if (!apiKey || typeof apiKey !== 'string') {
+  if (!apiKey || typeof apiKey !== 'string' || !apiKey.trim()) {
     throw new Error('API key is required via options.apiKey or context.secrets');
   }
-  return apiKey;
+  return apiKey.trim();
 }
 
 async function processWithWhisper(input, options, apiKey) {
-  const model = input.model || options.model || 'whisper-1';
+  const model = String(input.model || options.model || 'whisper-1').trim() || 'whisper-1';
   const task = input.task || options.task || 'transcribe';
-  const audioBytes = await readAudioBytes(input, options);
+  const audio = await readAudioBytes(input, options);
   const fields = [['model', model]];
 
   const responseFormat = String(input.response_format || options.response_format || '').trim().toLowerCase();
-  if (input.language) fields.push(['language', input.language]);
-  if (input.prompt) fields.push(['prompt', input.prompt]);
-  if (input.temperature !== undefined) fields.push(['temperature', String(input.temperature)]);
+  if (input.language) fields.push(['language', String(input.language)]);
+  if (input.prompt) fields.push(['prompt', String(input.prompt)]);
+  if (input.temperature !== undefined) {
+    const temp = Number(input.temperature);
+    if (!Number.isFinite(temp)) {
+      throw new Error('temperature must be a finite number');
+    }
+    fields.push(['temperature', String(temp)]);
+  }
   if (responseFormat) fields.push(['response_format', responseFormat]);
   if (input.timestamp_granularities) {
     fields.push(['timestamp_granularities', JSON.stringify(input.timestamp_granularities)]);
@@ -118,8 +124,8 @@ async function processWithWhisper(input, options, apiKey) {
   const encoded = encodeMultipart(fields, {
     name: 'file',
     filename: 'audio.mp3',
-    contentType: input.mimeType || options.mimeType || 'audio/mpeg',
-    bytes: audioBytes
+    contentType: input.mimeType || options.mimeType || audio.mimeType || 'audio/mpeg',
+    bytes: audio.bytes
   });
 
   const endpoint =
@@ -127,7 +133,7 @@ async function processWithWhisper(input, options, apiKey) {
       ? 'https://api.openai.com/v1/audio/translations'
       : 'https://api.openai.com/v1/audio/transcriptions';
 
-  const useRuntimeBase64 = typeof globalThis.Deno?.core?.ops?.op_http_request === 'function';
+  const useRuntimeBase64 = usesMaitaskRuntimeFetch();
   const response = await performFetch(
     endpoint,
     {
@@ -138,11 +144,11 @@ async function processWithWhisper(input, options, apiKey) {
       },
       ...(useRuntimeBase64 ? { bodyBase64: encoded.bodyBase64 } : { body: encoded.bytes })
     },
-    options
+    { ...(options || {}), maxResponseBytes: MAX_TEXT_RESPONSE_BYTES }
   );
 
   if (!response.ok) {
-    const errorText = await readBoundedErrorText(response);
+    const errorText = await readBoundedErrorText(response, MAX_ERROR_BYTES);
     throw new Error(`Whisper API Error (${response.status}): ${errorText}`);
   }
 
@@ -155,13 +161,7 @@ async function processWithWhisper(input, options, apiKey) {
     };
   }
 
-  let whisperResult;
-  if (!response?.body?.getReader && typeof response?.text !== 'function' && typeof response?.json === 'function') {
-    whisperResult = await response.json();
-  } else {
-    const rawJson = await readBoundedText(response, MAX_TEXT_RESPONSE_BYTES, 'Whisper response exceeds byte limit');
-    whisperResult = rawJson ? JSON.parse(rawJson) : {};
-  }
+  const whisperResult = await readBoundedJson(response, MAX_TEXT_RESPONSE_BYTES, 'Whisper response exceeds byte limit');
   return {
     text: whisperResult.text,
     language: whisperResult.language,
@@ -173,12 +173,12 @@ async function processWithWhisper(input, options, apiKey) {
 }
 
 async function processWithGemini(input, options, apiKey) {
-  const model = String(input.model || options.model || 'gemini-2.5-pro').trim();
+  const model = String(input.model || options.model || 'gemini-2.5-pro').trim() || 'gemini-2.5-pro';
   const task = input.task || options.task || 'analyze';
 
   let prompt;
   if (input.prompt) {
-    prompt = input.prompt;
+    prompt = String(input.prompt);
   } else {
     switch (task) {
       case 'transcribe':
@@ -196,10 +196,18 @@ async function processWithGemini(input, options, apiKey) {
     }
   }
 
-  let audioData = input.audioData;
-  if (input.audioUrl && !audioData) {
-    const audioBytes = await readAudioBytes(input, options);
-    audioData = bytesToBase64(audioBytes);
+  let audioBase64;
+  let detectedMimeType = '';
+  if (input.audioData) {
+    const parsed = parseAudioDataBase64(input.audioData);
+    audioBase64 = parsed.base64;
+    detectedMimeType = parsed.mimeType;
+  } else if (input.audioUrl) {
+    const audio = await readAudioBytes(input, options);
+    audioBase64 = bytesToBase64(audio.bytes);
+    detectedMimeType = audio.mimeType;
+  } else {
+    throw new Error('Either audioUrl or audioData is required');
   }
 
   const requestBody = {
@@ -209,8 +217,8 @@ async function processWithGemini(input, options, apiKey) {
           { text: prompt },
           {
             inlineData: {
-              mimeType: input.mimeType || options.mimeType || 'audio/mpeg',
-              data: audioData
+              mimeType: input.mimeType || options.mimeType || detectedMimeType || 'audio/mpeg',
+              data: audioBase64
             }
           }
         ]
@@ -229,15 +237,15 @@ async function processWithGemini(input, options, apiKey) {
       },
       body: JSON.stringify(requestBody)
     },
-    options
+    { ...(options || {}), maxResponseBytes: MAX_TEXT_RESPONSE_BYTES }
   );
 
   if (!response.ok) {
-    const errorText = await readBoundedErrorText(response);
+    const errorText = await readBoundedErrorText(response, MAX_ERROR_BYTES);
     throw new Error(`Gemini API Error (${response.status}): ${errorText}`);
   }
 
-  const geminiResult = await response.json();
+  const geminiResult = await readBoundedJson(response, MAX_TEXT_RESPONSE_BYTES, 'Gemini response exceeds byte limit');
   const analysisText = geminiResult.candidates?.[0]?.content?.parts?.[0]?.text || '';
   return {
     analysis: analysisText,
@@ -246,24 +254,34 @@ async function processWithGemini(input, options, apiKey) {
 }
 
 async function generateAudioWithOpenAI(input, options, apiKey) {
-  const model = input.model || options.model || 'tts-1-hd';
-  const voice = input.voice || options.voice || 'alloy';
+  const model = String(input.model || options.model || 'tts-1-hd').trim() || 'tts-1-hd';
+  const voice = String(input.voice || options.voice || 'alloy').trim() || 'alloy';
   const text = input.text || input.prompt;
 
-  if (!text) {
+  if (!text || typeof text !== 'string' || !text.trim()) {
     throw new Error('Text is required for audio generation');
+  }
+
+  const rawSpeed = input.speed ?? options.speed;
+  let speed = 1.0;
+  if (rawSpeed !== undefined && rawSpeed !== null && rawSpeed !== '') {
+    const parsedSpeed = Number(rawSpeed);
+    if (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.25 || parsedSpeed > 4.0) {
+      throw new Error('speed must be a finite number between 0.25 and 4.0');
+    }
+    speed = parsedSpeed;
   }
 
   const requestBody = {
     model,
     input: text,
     voice,
-    response_format: input.response_format || options.response_format || 'mp3',
-    speed: input.speed || options.speed || 1.0
+    response_format: String(input.response_format || options.response_format || 'mp3').trim() || 'mp3',
+    speed
   };
 
   if (model === 'gpt-4o-mini-tts' && (input.instruction || options.instruction)) {
-    requestBody.instruction = input.instruction || options.instruction;
+    requestBody.instruction = String(input.instruction || options.instruction);
   }
 
   const response = await performFetch(
@@ -276,17 +294,17 @@ async function generateAudioWithOpenAI(input, options, apiKey) {
       },
       body: JSON.stringify(requestBody)
     },
-    options
+    { ...(options || {}), maxResponseBytes: MAX_AUDIO_BYTES }
   );
 
   if (!response.ok) {
-    const errorText = await readBoundedErrorText(response);
+    const errorText = await readBoundedErrorText(response, MAX_ERROR_BYTES);
     throw new Error(`OpenAI TTS API Error (${response.status}): ${errorText}`);
   }
 
-  const audioBuffer = await response.arrayBuffer();
+  const audioBytes = await readBoundedAudioBytes(response, MAX_AUDIO_BYTES);
   return {
-    audioData: bytesToBase64(new Uint8Array(audioBuffer)),
+    audioData: bytesToBase64(audioBytes),
     format: requestBody.response_format,
     model,
     voice
@@ -295,44 +313,70 @@ async function generateAudioWithOpenAI(input, options, apiKey) {
 
 async function readAudioBytes(input, options = {}) {
   if (input.audioUrl) {
-    const parsed = new URL(String(input.audioUrl).trim());
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      throw new Error('audioUrl must use http or https');
+    let parsed;
+    try {
+      parsed = new URL(String(input.audioUrl).trim());
+    } catch {
+      throw new Error('audioUrl must be a valid HTTP or HTTPS URL');
+    }
+    const allowInsecureHttp = options?.allowInsecureHttp === true;
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && allowInsecureHttp)) {
+      throw new Error('audioUrl must use https unless options.allowInsecureHttp is enabled');
     }
     if (parsed.username || parsed.password) {
       throw new Error('audioUrl must not embed credentials');
     }
-    if (options.allowPrivateHosts !== true && isBlockedAudioHost(parsed.hostname)) {
+    if (options?.allowPrivateHosts !== true && isPrivateOrLocalHost(parsed.hostname)) {
       throw new Error('audioUrl host is not permitted');
     }
-    const audioResponse = await performFetch(
+    const audioResponse = await performIdempotentGet(
       parsed.toString(),
-      {},
       { ...(options || {}), maxResponseBytes: MAX_AUDIO_BYTES },
       'audioUrl redirects are not allowed'
     );
     if (!audioResponse.ok) {
-      if (audioResponse?.body && typeof audioResponse.body.cancel === 'function') {
-        try { await audioResponse.body.cancel(); } catch {}
-      }
+      await cancelBodyQuietly(audioResponse);
       throw new Error(`Failed to fetch audio (${audioResponse.status})`);
     }
-    return await readBoundedAudioBytes(audioResponse, MAX_AUDIO_BYTES);
+    const contentType = String(audioResponse.headers?.get?.('content-type') || '').split(';')[0].trim();
+    const bytes = await readBoundedAudioBytes(audioResponse, MAX_AUDIO_BYTES);
+    return { bytes, mimeType: contentType };
   }
 
   if (input.audioData) {
-    return base64ToBytes(input.audioData);
+    const parsed = parseAudioDataBase64(input.audioData);
+    return { bytes: base64ToBytes(parsed.base64), mimeType: parsed.mimeType };
   }
 
   throw new Error('Either audioUrl or audioData is required');
 }
 
+function parseAudioDataBase64(rawValue) {
+  if (typeof rawValue !== 'string' || !rawValue.trim()) {
+    throw new Error('audioData must be a non-empty Base64 string');
+  }
+  let trimmed = rawValue.trim();
+  let mimeType = '';
+  const dataUriMatch = trimmed.match(/^data:([^;,\s]+);base64,/i);
+  if (dataUriMatch) {
+    mimeType = dataUriMatch[1].trim();
+    trimmed = trimmed.slice(dataUriMatch[0].length);
+  }
+  const clean = trimmed.replace(/\s+/g, '');
+  if (!clean || !isCanonicalBase64(clean)) {
+    throw new Error('audioData must be valid canonical Base64');
+  }
+  const estimatedBytes = estimateDecodedBase64Bytes(clean);
+  if (estimatedBytes > MAX_AUDIO_BYTES) {
+    throw new Error('Audio payload exceeds 25MB limit');
+  }
+  return { base64: clean, mimeType };
+}
+
 async function readBoundedAudioBytes(response, maxBytes) {
   const contentLength = Number(response.headers?.get?.('content-length') || 0);
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    if (response?.body && typeof response.body.cancel === 'function') {
-      try { await response.body.cancel(); } catch {}
-    }
+    await cancelBodyQuietly(response);
     throw new Error('Audio payload exceeds 25MB limit');
   }
   if (response?.body && typeof response.body.getReader === 'function') {
@@ -344,7 +388,7 @@ async function readBoundedAudioBytes(response, maxBytes) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
-        const part = value instanceof Uint8Array ? value : new Uint8Array(value);
+        const part = toUint8Array(value);
         if (total + part.byteLength > maxBytes) {
           throw new Error('Audio payload exceeds 25MB limit');
         }
@@ -362,14 +406,36 @@ async function readBoundedAudioBytes(response, maxBytes) {
     }
     return merged;
   }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength > maxBytes) {
-    throw new Error('Audio payload exceeds 25MB limit');
+  if (typeof response?.arrayBuffer === 'function') {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error('Audio payload exceeds 25MB limit');
+    }
+    return bytes;
   }
-  return bytes;
+  throw new Error('Audio response body is unavailable');
+}
+
+async function readBoundedJson(response, maxBytes, limitMessage) {
+  if (!response?.body?.getReader && typeof response?.text !== 'function' && typeof response?.json === 'function') {
+    const parsed = await response.json();
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  }
+  const rawJson = await readBoundedText(response, maxBytes, limitMessage);
+  if (!rawJson) return {};
+  try {
+    return JSON.parse(rawJson);
+  } catch {
+    throw new Error('Upstream audio API returned invalid JSON');
+  }
 }
 
 async function readBoundedText(response, maxBytes, limitMessage) {
+  const contentLength = Number(response.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await cancelBodyQuietly(response);
+    throw new Error(limitMessage);
+  }
   if (response?.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
@@ -380,11 +446,12 @@ async function readBoundedText(response, maxBytes, limitMessage) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
-        if (total + value.byteLength > maxBytes) {
+        const chunk = toUint8Array(value);
+        if (total + chunk.byteLength > maxBytes) {
           throw new Error(limitMessage);
         }
-        out += decoder ? decoder.decode(value, { stream: true }) : String.fromCharCode(...value);
-        total += value.byteLength;
+        out += decoder ? decoder.decode(chunk, { stream: true }) : bytesToLatin1(chunk);
+        total += chunk.byteLength;
       }
     } finally {
       try { await reader.cancel(); } catch {}
@@ -393,7 +460,7 @@ async function readBoundedText(response, maxBytes, limitMessage) {
     return out;
   }
   const text = await response.text();
-  if (typeof text === 'string' && text.length > maxBytes) {
+  if (typeof text === 'string' && utf8ByteLength(text) > maxBytes) {
     throw new Error(limitMessage);
   }
   return text || '';
@@ -415,6 +482,58 @@ function resolveTimeoutMs(options = {}) {
   return Math.min(Math.max(Math.trunc(n), 1000), 120000);
 }
 
+function resolveGetRetries(options = {}) {
+  const n = Number(options?.retries);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(Math.max(Math.trunc(n), 0), 3);
+}
+
+async function performIdempotentGet(url, options = {}, redirectErrorMessage = 'audioUrl redirects are not allowed') {
+  const timeoutMs = resolveTimeoutMs(options);
+  const maxRetries = resolveGetRetries(options);
+  const deadlineAt = Date.now() + timeoutMs;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const remainingMs = attempt === 0 ? timeoutMs : Math.max(1000, deadlineAt - Date.now());
+    try {
+      const response = await performFetch(
+        url,
+        { method: 'GET' },
+        { ...(options || {}), timeoutMs: remainingMs },
+        redirectErrorMessage
+      );
+      if (!response.ok && attempt < maxRetries && RETRYABLE_GET_STATUSES.has(response.status)) {
+        await cancelBodyQuietly(response);
+        const waitMs = computeJitteredBackoff(attempt);
+        if (deadlineAt - Date.now() > waitMs + 50) {
+          await sleep(waitMs);
+          continue;
+        }
+      }
+      return response;
+    } catch (error) {
+      if (error?.nonRetryable || attempt >= maxRetries) {
+        throw error;
+      }
+      const waitMs = computeJitteredBackoff(attempt);
+      if (deadlineAt - Date.now() <= waitMs + 50) {
+        throw error;
+      }
+      await sleep(waitMs);
+    }
+  }
+  throw new Error('Failed to fetch audio');
+}
+
+function computeJitteredBackoff(attempt) {
+  const base = Math.min(1500, 75 * Math.pow(2, attempt));
+  return Math.max(10, Math.round(base * (0.75 + Math.random() * 0.5)));
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function performFetch(url, init = {}, options = {}, redirectErrorMessage = 'HTTP redirects are not allowed') {
   const timeoutMs = resolveTimeoutMs(options);
   const runtimeFetch = usesMaitaskRuntimeFetch();
@@ -433,12 +552,19 @@ async function performFetch(url, init = {}, options = {}, redirectErrorMessage =
     }
     const response = await fetch(url, fetchInit);
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      if (response?.body && typeof response.body.cancel === 'function') {
-        try { await response.body.cancel(); } catch {}
-      }
-      throw new Error(redirectErrorMessage);
+      await cancelBodyQuietly(response);
+      const redirectErr = new Error(redirectErrorMessage);
+      redirectErr.nonRetryable = true;
+      throw redirectErr;
     }
     return response;
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+      timeoutErr.nonRetryable = true;
+      throw timeoutErr;
+    }
+    throw error;
   } finally {
     if (timer !== null) {
       clearTimeout(timer);
@@ -446,7 +572,13 @@ async function performFetch(url, init = {}, options = {}, redirectErrorMessage =
   }
 }
 
-async function readBoundedErrorText(response, maxBytes = 16384) {
+async function cancelBodyQuietly(response) {
+  if (response?.body && typeof response.body.cancel === 'function') {
+    try { await response.body.cancel(); } catch {}
+  }
+}
+
+async function readBoundedErrorText(response, maxBytes = MAX_ERROR_BYTES) {
   if (response?.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
@@ -457,10 +589,11 @@ async function readBoundedErrorText(response, maxBytes = 16384) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
+          const chunk = toUint8Array(value);
           const remaining = maxBytes - total;
-          const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-          out += decoder ? decoder.decode(slice, { stream: true }) : String.fromCharCode(...slice);
-          total += value.byteLength;
+          const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+          out += decoder ? decoder.decode(slice, { stream: true }) : bytesToLatin1(slice);
+          total += slice.byteLength;
           if (total >= maxBytes) break;
         }
       }
@@ -479,7 +612,32 @@ async function readBoundedErrorText(response, maxBytes = 16384) {
   return '';
 }
 
-function isBlockedAudioHost(hostname) {
+function sanitizeErrorMessage(rawMessage, secret) {
+  let msg = String(rawMessage || 'Audio processing failed');
+  if (secret) {
+    msg = msg.split(secret).join('[redacted]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) {
+      msg = msg.split(encoded).join('[redacted]');
+    }
+  }
+  msg = msg.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[redacted-url]');
+  return msg.slice(0, MAX_ERROR_MESSAGE_LENGTH);
+}
+
+function isPrivateOrLocalIpv4(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function isPrivateOrLocalHost(hostname) {
   const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (
     !host ||
@@ -503,22 +661,25 @@ function isBlockedAudioHost(hostname) {
     if (allZero || isLoopback) return true;
     if ((hextets[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
     if ((hextets[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
-    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) return true; // ::ffff:0:0/96
+    // IPv4-mapped ::ffff:0:0/96
+    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    // IPv4-compatible ::/96
+    if (hextets.slice(0, 6).every(part => part === 0)) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets.slice(2, 6).every(part => part === 0)) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
     return false;
   }
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!ipv4) return false;
   const [, a, b, c, d] = ipv4.map(Number);
   if ([a, b, c, d].some(octet => octet < 0 || octet > 255)) return true;
-  return (
-    a === 10 ||
-    a === 127 ||
-    a === 0 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  );
+  return isPrivateOrLocalIpv4(a, b);
 }
 
 function parseIpv6Hextets(address) {
@@ -594,29 +755,117 @@ function encodeMultipart(fields, file) {
   return { boundary, bytes, bodyBase64: bytesToBase64(bytes) };
 }
 
+function toUint8Array(value) {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(value);
+}
+
+function bytesToLatin1(bytes) {
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize)));
+  }
+  return parts.join('');
+}
+
+function utf8ByteLength(text) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.byteLength(text, 'utf8');
+  }
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return utf8Encode(text).byteLength;
+}
+
 function utf8Encode(value) {
   if (typeof TextEncoder === 'function') {
     return new TextEncoder().encode(value);
   }
   const bytes = [];
   for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 128) bytes.push(code);
-    else if (code < 2048) bytes.push(192 | (code >> 6), 128 | (code & 63));
-    else bytes.push(224 | (code >> 12), 128 | ((code >> 6) & 63), 128 | (code & 63));
+    let code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
   }
   return Uint8Array.from(bytes);
 }
 
-function bytesToBase64(bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
+function base64CharValue(code) {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 43) return 62;
+  if (code === 47) return 63;
+  return -1;
+}
+
+function isCanonicalBase64(value) {
+  if (typeof value !== 'string') return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  let pad = 0;
+  if (value.charCodeAt(len - 1) === 61) {
+    pad = 1;
+    if (value.charCodeAt(len - 2) === 61) pad = 2;
   }
-  return btoa(binary);
+  const dataEnd = len - pad;
+  for (let i = 0; i < dataEnd; i += 1) {
+    if (base64CharValue(value.charCodeAt(i)) < 0) return false;
+  }
+  if (pad === 1) {
+    if ((base64CharValue(value.charCodeAt(len - 2)) & 0x03) !== 0) return false;
+  } else if (pad === 2) {
+    if ((base64CharValue(value.charCodeAt(len - 3)) & 0x0f) !== 0) return false;
+  }
+  return true;
+}
+
+function estimateDecodedBase64Bytes(clean) {
+  const len = clean.length;
+  if (len === 0) return 0;
+  let pad = 0;
+  if (clean.charCodeAt(len - 1) === 61) {
+    pad = 1;
+    if (clean.charCodeAt(len - 2) === 61) pad = 2;
+  }
+  return (len / 4) * 3 - pad;
+}
+
+function bytesToBase64(bytes) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  return btoa(bytesToLatin1(bytes));
 }
 
 function base64ToBytes(value) {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(value, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {

@@ -6,8 +6,21 @@
  * @license MIT
  */
 
-const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const PACKAGE_VERSION = '0.1.1';
+const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_ERROR_BYTES = 16 * 1024;
+const MAX_ERROR_MESSAGE_LENGTH = 16 * 1024;
+const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection']);
+const SENSITIVE_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'api-key',
+  'cookie',
+  'set-cookie',
+  'x-auth-token'
+]);
 
 async function execute(input, options = {}, context = {}) {
   const activeSecrets = [];
@@ -21,7 +34,9 @@ async function execute(input, options = {}, context = {}) {
       safeOptions.allowPrivateHosts === true
     );
     const query = readRequiredString(payload.query, 'query');
-    const timeoutMs = readTimeout(payload.timeoutMs ?? safeOptions.timeoutMs);
+    const timeoutMs = readTimeout(safeOptions.timeoutMs);
+    const maxResponseBytes = readMaxResponseBytes(safeOptions.maxResponseBytes);
+
     const secrets = Object.create(null);
     copySafeOwnEntries(secrets, asObjectOrEmpty(safeOptions.secrets));
     copySafeOwnEntries(secrets, asObjectOrEmpty(safeContext.secrets));
@@ -38,24 +53,18 @@ async function execute(input, options = {}, context = {}) {
       query,
       variables: asObjectOrDefault(payload.variables, {})
     };
-
-    const headers = {
-      'Content-Type': 'application/json',
-      ...asHeaders(payload.headers)
-    };
-    const tokenSecret = readOptionalString(safeOptions.tokenSecret);
-    if (tokenSecret) {
-      if (!isSafeKey(tokenSecret) || !Object.hasOwn(secrets, tokenSecret)) {
-        throw new Error(`${tokenSecret} is required`);
-      }
-      headers.Authorization = `Bearer ${readRequiredString(secrets[tokenSecret], tokenSecret)}`;
+    if (typeof payload.operationName === 'string' && payload.operationName.trim()) {
+      requestBody.operationName = payload.operationName.trim();
     }
+
+    const headers = buildRequestHeaders(payload.headers, safeOptions.headers, safeOptions.tokenSecret, secrets, activeSecrets);
 
     const result = await fetchJson(url, {
       method: 'POST',
       headers,
       body: requestBody,
-      timeoutMs
+      timeoutMs,
+      maxResponseBytes
     });
 
     const errors = Array.isArray(result.errors) ? result.errors : [];
@@ -78,7 +87,7 @@ async function execute(input, options = {}, context = {}) {
           package: '@maitask/graphql-client',
           url: safeMetaUrl,
           timestamp: new Date().toISOString(),
-          version: '0.1.1'
+          version: PACKAGE_VERSION
         }
       };
     }
@@ -94,7 +103,7 @@ async function execute(input, options = {}, context = {}) {
         package: '@maitask/graphql-client',
         url: safeMetaUrl,
         timestamp: new Date().toISOString(),
-        version: '0.1.1'
+        version: PACKAGE_VERSION
       }
     };
   } catch (error) {
@@ -102,12 +111,60 @@ async function execute(input, options = {}, context = {}) {
   }
 }
 
-if (typeof module !== "undefined") {
+if (typeof module !== 'undefined') {
   module.exports = { execute };
 }
 execute;
 
-async function fetchJson(url, { method, headers, body, timeoutMs }) {
+function buildRequestHeaders(inputHeaders, optionHeaders, rawTokenSecret, secrets, activeSecrets) {
+  const canonical = new Map();
+  canonical.set('content-type', ['Content-Type', 'application/json']);
+
+  const applyLayer = (source) => {
+    const parsed = asHeaders(source);
+    for (const key of Object.keys(parsed)) {
+      const lower = key.toLowerCase();
+      if (FORBIDDEN_HEADERS.has(lower)) {
+        throw new Error(`Header '${key}' is not permitted`);
+      }
+      canonical.set(lower, [key, parsed[key]]);
+    }
+  };
+
+  applyLayer(inputHeaders);
+  applyLayer(optionHeaders);
+
+  const tokenSecret = readOptionalString(rawTokenSecret);
+  if (tokenSecret) {
+    if (!isSafeKey(tokenSecret) || !Object.hasOwn(secrets, tokenSecret)) {
+      throw new Error(`${tokenSecret} is required`);
+    }
+    const tokenValue = readRequiredString(secrets[tokenSecret], tokenSecret);
+    canonical.set('authorization', ['Authorization', `Bearer ${tokenValue}`]);
+  }
+
+  // Always enforce JSON content-type for GraphQL JSON POST body
+  canonical.set('content-type', ['Content-Type', 'application/json']);
+
+  const headers = Object.create(null);
+  for (const [lower, [name, val]] of canonical.entries()) {
+    headers[name] = val;
+    if (SENSITIVE_HEADER_NAMES.has(lower) && val) {
+      activeSecrets.push(val);
+      for (const part of val.split(/\s+/)) {
+        if (part.length >= 6) activeSecrets.push(part);
+      }
+    }
+  }
+  return headers;
+}
+
+async function fetchJson(url, { method, headers, body, timeoutMs, maxResponseBytes }) {
+  const serializedBody = JSON.stringify(body);
+  if (utf8ByteLength(serializedBody) > MAX_REQUEST_BODY_BYTES) {
+    throw new Error(`GraphQL request body exceeds ${MAX_REQUEST_BODY_BYTES} byte limit`);
+  }
+
   const runtimeFetch = usesMaitaskRuntimeFetch();
   const controller = runtimeFetch ? null : new AbortController();
   const timer = runtimeFetch ? null : setTimeout(() => controller.abort(), timeoutMs);
@@ -116,36 +173,42 @@ async function fetchJson(url, { method, headers, body, timeoutMs }) {
     const fetchInit = {
       method,
       headers,
-      body: JSON.stringify(body),
+      body: serializedBody,
       redirect: 'manual',
       timeoutMs
     };
     if (runtimeFetch) {
-      fetchInit.maxResponseBytes = MAX_RESPONSE_BYTES;
+      fetchInit.maxResponseBytes = maxResponseBytes;
     } else {
       fetchInit.signal = controller.signal;
     }
     const response = await fetch(url, fetchInit);
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      await cancelBodyQuietly(response);
       throw new Error('GraphQL client does not follow HTTP redirects');
     }
 
     if (!response.ok) {
       const errorText = await readBoundedText(response, MAX_ERROR_BYTES, false);
       const errorJson = tryParseJson(errorText);
-      throw new Error(errorJson?.errors?.[0]?.message || errorJson?.message || errorText || `Request failed with status ${response.status}`);
+      throw new Error(
+        errorJson?.errors?.[0]?.message ||
+          errorJson?.message ||
+          errorText ||
+          `Request failed with status ${response.status}`
+      );
     }
 
-    const text = await readBoundedText(response, MAX_RESPONSE_BYTES, true);
+    const text = await readBoundedText(response, maxResponseBytes, true);
     const json = tryParseJson(text);
 
-    if (json == null) {
+    if (json == null || typeof json !== 'object' || Array.isArray(json)) {
       throw new Error('GraphQL response is not valid JSON');
     }
 
     return json;
   } catch (error) {
-    if (error.name === 'AbortError') {
+    if (error?.name === 'AbortError') {
       throw new Error(`Request timed out after ${timeoutMs}ms`);
     }
     throw error;
@@ -153,6 +216,12 @@ async function fetchJson(url, { method, headers, body, timeoutMs }) {
     if (timer !== null) {
       clearTimeout(timer);
     }
+  }
+}
+
+async function cancelBodyQuietly(response) {
+  if (response?.body && typeof response.body.cancel === 'function') {
+    try { await response.body.cancel(); } catch {}
   }
 }
 
@@ -180,10 +249,11 @@ function asHeaders(value) {
     if (!Object.hasOwn(value, key) || !isSafeKey(key)) continue;
     const item = value[key];
     if (item == null) continue;
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[\r\n\0]/.test(String(item))) {
+    const strVal = String(item);
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[\r\n\0]/.test(strVal)) {
       throw new Error(`Invalid header '${key}'`);
     }
-    headers[key] = String(item);
+    headers[key] = strVal;
   }
   return headers;
 }
@@ -237,20 +307,37 @@ function asObjectOrEmpty(value) {
 }
 
 function readRequiredUrl(value, allowInsecureHttp, allowPrivateHosts) {
-  const url = new URL(readRequiredString(value, 'url'));
+  let url;
+  try {
+    url = new URL(readRequiredString(value, 'url'));
+  } catch {
+    throw new Error('url must be a valid HTTP or HTTPS URL');
+  }
   if (url.username || url.password) {
     throw new Error('url must not include embedded credentials');
   }
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && allowInsecureHttp)) {
     throw new Error('url must use https unless allowInsecureHttp is enabled');
   }
-  if (!allowPrivateHosts && isBlockedHost(url.hostname)) {
+  if (!allowPrivateHosts && isPrivateOrLocalHost(url.hostname)) {
     throw new Error('url must not point to a private or internal host');
   }
   return url.toString();
 }
 
-function isBlockedHost(hostname) {
+function isPrivateOrLocalIpv4(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function isPrivateOrLocalHost(hostname) {
   const normalized = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (
     !normalized ||
@@ -274,22 +361,22 @@ function isBlockedHost(hostname) {
     if (allZero || isLoopback) return true;
     if ((hextets[0] & 0xffc0) === 0xfe80) return true;
     if ((hextets[0] & 0xfe00) === 0xfc00) return true;
-    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) return true;
+    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    if (hextets.slice(0, 6).every(part => part === 0)) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
+    if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets.slice(2, 6).every(part => part === 0)) {
+      return isPrivateOrLocalIpv4((hextets[6] >>> 8) & 0xff, hextets[6] & 0xff);
+    }
     return false;
   }
   const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!ipv4) return false;
   const [, a, b, c, d] = ipv4.map(Number);
   if ([a, b, c, d].some(octet => octet < 0 || octet > 255)) return true;
-  return (
-    a === 10 ||
-    a === 127 ||
-    a === 0 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  );
+  return isPrivateOrLocalIpv4(a, b);
 }
 
 function parseIpv6Hextets(address) {
@@ -331,10 +418,48 @@ function parseIpv6Hextets(address) {
 function readTimeout(value) {
   const timeout = Number(value);
   if (!Number.isFinite(timeout) || timeout <= 0) return 30000;
-  return Math.min(timeout, 120000);
+  return Math.min(Math.max(Math.trunc(timeout), 1), 120000);
+}
+
+function readMaxResponseBytes(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MAX_RESPONSE_BYTES;
+  return Math.min(Math.max(Math.trunc(parsed), 1024), DEFAULT_MAX_RESPONSE_BYTES);
+}
+
+function toUint8Array(value) {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(value);
+}
+
+function bytesToLatin1(bytes) {
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize)));
+  }
+  return parts.join('');
+}
+
+function utf8ByteLength(text) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.byteLength(text, 'utf8');
+  }
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length * 3;
 }
 
 async function readBoundedText(response, maxBytes, throwOnLimit) {
+  if (throwOnLimit) {
+    const contentLength = Number(response.headers?.get?.('content-length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await cancelBodyQuietly(response);
+      throw new Error(`GraphQL response exceeds ${maxBytes} byte limit`);
+    }
+  }
   if (response?.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
@@ -345,19 +470,20 @@ async function readBoundedText(response, maxBytes, throwOnLimit) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
-        if (totalBytes + value.byteLength > maxBytes) {
+        const chunk = toUint8Array(value);
+        if (totalBytes + chunk.byteLength > maxBytes) {
           if (throwOnLimit) {
             throw new Error(`GraphQL response exceeds ${maxBytes} byte limit`);
           }
           const remaining = maxBytes - totalBytes;
           if (remaining > 0) {
-            const slice = value.subarray(0, remaining);
-            out += decoder ? decoder.decode(slice, { stream: true }) : String.fromCharCode(...slice);
+            const slice = chunk.subarray(0, remaining);
+            out += decoder ? decoder.decode(slice, { stream: true }) : bytesToLatin1(slice);
           }
           break;
         }
-        out += decoder ? decoder.decode(value, { stream: true }) : String.fromCharCode(...value);
-        totalBytes += value.byteLength;
+        out += decoder ? decoder.decode(chunk, { stream: true }) : bytesToLatin1(chunk);
+        totalBytes += chunk.byteLength;
       }
     } finally {
       try {
@@ -368,7 +494,7 @@ async function readBoundedText(response, maxBytes, throwOnLimit) {
     return out;
   }
   const text = await response.text();
-  if (typeof text === 'string' && text.length > maxBytes) {
+  if (typeof text === 'string' && utf8ByteLength(text) > maxBytes) {
     if (throwOnLimit) {
       throw new Error(`GraphQL response exceeds ${maxBytes} byte limit`);
     }
@@ -379,12 +505,17 @@ async function readBoundedText(response, maxBytes, throwOnLimit) {
 
 function buildError(error, code, type, activeSecrets = []) {
   let safeMessage = String(error?.message || 'Unknown error');
-  for (const secret of activeSecrets || []) {
-    if (typeof secret === 'string' && secret) {
-      safeMessage = safeMessage.split(secret).join('[redacted]');
+  const uniqueSecrets = [...new Set((activeSecrets || []).filter(s => typeof s === 'string' && s))]
+    .sort((a, b) => b.length - a.length);
+  for (const secret of uniqueSecrets) {
+    safeMessage = safeMessage.split(secret).join('[redacted]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) {
+      safeMessage = safeMessage.split(encoded).join('[redacted]');
     }
   }
   safeMessage = safeMessage.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[redacted-url]');
+  safeMessage = safeMessage.slice(0, MAX_ERROR_MESSAGE_LENGTH);
   return {
     success: false,
     error: {
@@ -395,7 +526,7 @@ function buildError(error, code, type, activeSecrets = []) {
     metadata: {
       package: '@maitask/graphql-client',
       timestamp: new Date().toISOString(),
-      version: '0.1.1'
+      version: PACKAGE_VERSION
     }
   };
 }
