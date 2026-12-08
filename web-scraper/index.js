@@ -4,6 +4,7 @@ const MAX_PATTERN_MATCHES = 1000;
 const DEFAULT_CONCURRENCY = 5;
 const MAX_READ_RETRIES = 2;
 const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const TITLE_TAG_REGEX = /<title[^>]*>(.*?)<\/title>/i;
 
 async function mapWithConcurrency(items, concurrency, mapper) {
     const results = new Array(items.length);
@@ -41,9 +42,14 @@ async function execute(input, options = {}, context = {}) {
             ? Math.min(Math.max(Math.trunc(rawConcurrency), 1), 10)
             : DEFAULT_CONCURRENCY;
 
+        const compiledPatterns = precompilePatterns(safeOptions.patterns);
+        const scraperOptions = compiledPatterns
+            ? { ...safeOptions, _compiledPatterns: compiledPatterns }
+            : safeOptions;
+
         const results = await mapWithConcurrency(targets, concurrency, async (target) => {
             try {
-                return await scrapeTarget(target, safeOptions);
+                return await scrapeTarget(target, scraperOptions);
             } catch (error) {
                 return {
                     url: typeof target === 'object' && target !== null ? target.url : target,
@@ -156,6 +162,7 @@ async function scrapeTarget(target, options) {
         });
     }
 
+    const metaMap = extractMetaFields(html);
     return {
         url: safeUrl,
         label: descriptor.label || descriptor.name || null,
@@ -163,13 +170,13 @@ async function scrapeTarget(target, options) {
         success: true,
         title: extractTag(html, 'title'),
         meta: {
-            description: extractMeta(html, 'description'),
-            keywords: extractMeta(html, 'keywords'),
-            author: extractMeta(html, 'author')
+            description: metaMap.description,
+            keywords: metaMap.keywords,
+            author: metaMap.author
         },
         headings: extractHeadings(html, options.headingLevels),
         links: extractLinks(html, options.linkFilters),
-        patterns: evaluatePatterns(html, options.patterns),
+        patterns: evaluatePatterns(html, options._compiledPatterns || options.patterns),
         customData: customData,
         fetchedAt: new Date().toISOString()
     };
@@ -192,34 +199,46 @@ function normalizeTargets(input) {
 }
 
 function extractTag(html, tag) {
-    const regex = new RegExp(`<${tag}[^>]*>(.*?)</${tag}>`, 'i');
+    const regex = tag === 'title' ? TITLE_TAG_REGEX : new RegExp(`<${tag}[^>]*>(.*?)</${tag}>`, 'i');
     const match = html.match(regex);
     return match ? decodeEntities(match[1]) : null;
 }
 
-function extractMeta(html, name) {
-    const target = String(name || '').toLowerCase();
+function extractMetaFields(html) {
+    const out = { description: null, keywords: null, author: null };
     const metaRegex = /<meta\b([^>]*)>/gi;
     let match;
+    let found = 0;
     while ((match = metaRegex.exec(html)) !== null) {
         const attrs = parseAttributes(match[1]);
         const key = String(attrs.name || attrs.property || '').toLowerCase();
-        if (key === target && Object.prototype.hasOwnProperty.call(attrs, 'content')) {
-            return decodeEntities(String(attrs.content));
+        if (
+            (key === 'description' || key === 'keywords' || key === 'author') &&
+            out[key] === null &&
+            Object.prototype.hasOwnProperty.call(attrs, 'content')
+        ) {
+            out[key] = decodeEntities(String(attrs.content));
+            found += 1;
+            if (found === 3) break;
         }
     }
-    return null;
+    return out;
 }
 
 function extractHeadings(html, levels) {
-    const allowed = Array.isArray(levels) && levels.length ? levels.map(level => String(level).toLowerCase()) : ['h1', 'h2', 'h3'];
+    const allowed = new Set(
+        Array.isArray(levels) && levels.length
+            ? levels.map(level => String(level).toLowerCase())
+            : ['h1', 'h2', 'h3']
+    );
     const result = [];
     const regex = /<(h[1-6])[^>]*>(.*?)<\/\1>/gi;
     let match;
     while ((match = regex.exec(html)) !== null) {
-        if (allowed.indexOf(match[1].toLowerCase()) === -1) continue;
+        const level = match[1].toLowerCase();
+        if (!allowed.has(level)) continue;
         result.push({
-            level: match[1].toLowerCase(),
+            level,
             text: decodeEntities(stripTags(match[2]))
         });
     }
@@ -242,34 +261,55 @@ function extractLinks(html, filter) {
     return result;
 }
 
-function evaluatePatterns(html, patterns) {
-    if (!Array.isArray(patterns) || !patterns.length) return [];
+function precompilePatterns(patterns) {
+    if (!Array.isArray(patterns) || !patterns.length) return null;
     return patterns.map(entry => {
         const item = typeof entry === 'string' ? { name: entry, pattern: entry } : (entry || {});
         if (!item.pattern) {
-            return { name: item.name || 'pattern', matches: [] };
+            return { _compiled: true, name: item.name || 'pattern', empty: true };
         }
         const patternText = String(item.pattern);
         if (patternText.length > MAX_PATTERN_LENGTH) {
-            return { name: item.name || 'pattern', error: `Pattern exceeds maximum length of ${MAX_PATTERN_LENGTH} characters`, matches: [] };
+            return {
+                _compiled: true,
+                name: item.name || 'pattern',
+                error: `Pattern exceeds maximum length of ${MAX_PATTERN_LENGTH} characters`
+            };
         }
         try {
             const regex = new RegExp(patternText, item.flags || 'gi');
-            const matches = [];
-            let match;
-            while ((match = regex.exec(html)) !== null) {
-                matches.push(match[0]);
-                if (matches.length >= MAX_PATTERN_MATCHES) break;
-                if (!regex.global) break;
-                if (match[0] === '') {
-                    if (regex.lastIndex >= html.length) break;
-                    regex.lastIndex += 1;
-                }
-            }
-            return { name: item.name || patternText, matches };
+            return { _compiled: true, name: item.name || patternText, regex };
         } catch (error) {
-            return { name: item.name || patternText || 'pattern', error: error.message, matches: [] };
+            return { _compiled: true, name: item.name || patternText || 'pattern', error: error.message };
         }
+    });
+}
+
+function evaluatePatterns(html, patterns) {
+    if (!Array.isArray(patterns) || !patterns.length) return [];
+    const compiled = patterns[0] && patterns[0]._compiled ? patterns : precompilePatterns(patterns);
+    if (!compiled) return [];
+    return compiled.map(spec => {
+        if (spec.empty) {
+            return { name: spec.name, matches: [] };
+        }
+        if (spec.error) {
+            return { name: spec.name, error: spec.error, matches: [] };
+        }
+        const regex = spec.regex;
+        regex.lastIndex = 0;
+        const matches = [];
+        let match;
+        while ((match = regex.exec(html)) !== null) {
+            matches.push(match[0]);
+            if (matches.length >= MAX_PATTERN_MATCHES) break;
+            if (!regex.global) break;
+            if (match[0] === '') {
+                if (regex.lastIndex >= html.length) break;
+                regex.lastIndex += 1;
+            }
+        }
+        return { name: spec.name, matches };
     });
 }
 
