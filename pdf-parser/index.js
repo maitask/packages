@@ -8,7 +8,20 @@
 
 const PACKAGE_NAME = '@maitask/pdf-parser';
 const PACKAGE_VERSION = '0.1.1';
-const INFO_KEYS = ['Title', 'Author', 'Subject', 'Creator', 'Producer', 'CreationDate', 'ModDate'];
+const INFO_KEY_PATTERNS = [
+  ['Title', 'title'],
+  ['Author', 'author'],
+  ['Subject', 'subject'],
+  ['Creator', 'creator'],
+  ['Producer', 'producer'],
+  ['CreationDate', 'creationDate'],
+  ['ModDate', 'modificationDate']
+].map(([key, outputKey]) => ({
+  key,
+  outputKey,
+  isDate: key === 'CreationDate' || key === 'ModDate',
+  regex: new RegExp(`/${key}\\s*(\\((?:\\\\.|[^\\\\)])*\\)|<[^>]*>)`)
+}));
 
 const BASE64_LOOKUP = (() => {
   const table = new Int8Array(128).fill(-1);
@@ -615,16 +628,13 @@ function extractInfoDictionary(source) {
     const objectMatch = source.match(objectPattern);
     if (objectMatch) haystack = objectMatch[1];
   }
-  for (const key of INFO_KEYS) {
-    const match = haystack.match(new RegExp(`/${key}\\s*(\\((?:\\\\.|[^\\\\)])*\\)|<[^>]*>)`));
+  for (let i = 0; i < INFO_KEY_PATTERNS.length; i += 1) {
+    const entry = INFO_KEY_PATTERNS[i];
+    const match = haystack.match(entry.regex);
     if (!match) continue;
     const value = decodePdfString(match[1]).trim();
     if (!value) continue;
-    if (key === 'CreationDate' || key === 'ModDate') {
-      info[key === 'CreationDate' ? 'creationDate' : 'modificationDate'] = parsePdfDate(value);
-    } else {
-      info[key.charAt(0).toLowerCase() + key.slice(1)] = value;
-    }
+    info[entry.outputKey] = entry.isDate ? parsePdfDate(value) : value;
   }
   return info;
 }
