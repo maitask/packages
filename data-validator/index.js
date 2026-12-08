@@ -966,28 +966,25 @@ function validateCustomRules(item, customRules) {
     return errors;
 }
 
+const SUSPICIOUS_DATA_VALUES = new Set(['null', 'undefined', 'N/A', 'n/a', 'NULL', 'nil']);
+
 function performDataQualityChecks(item) {
     const warnings = [];
 
     if (typeof item === 'object' && item !== null) {
-        // Check for empty strings
-        Object.keys(item).forEach(key => {
+        const keys = Object.keys(item);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
             const value = item[key];
-            if (typeof value === 'string' && value.trim() === '') {
+            if (typeof value !== 'string') continue;
+            if (value.trim() === '') {
                 warnings.push({
                     field: key,
                     rule: 'data-quality',
                     message: `Field ${key} contains only whitespace`,
                     severity: 'warning'
                 });
-            }
-        });
-
-        // Check for suspicious patterns
-        const suspiciousValues = ['null', 'undefined', 'N/A', 'n/a', 'NULL', 'nil'];
-        Object.keys(item).forEach(key => {
-            const value = item[key];
-            if (typeof value === 'string' && suspiciousValues.includes(value)) {
+            } else if (SUSPICIOUS_DATA_VALUES.has(value)) {
                 warnings.push({
                     field: key,
                     rule: 'data-quality',
@@ -995,7 +992,7 @@ function performDataQualityChecks(item) {
                     severity: 'warning'
                 });
             }
-        });
+        }
     }
 
     return warnings;
@@ -1016,25 +1013,31 @@ function getNestedValue(obj, path) {
 
 function generateValidationSummary(results) {
     const total = results.length;
-    const valid = results.filter(r => r.valid).length;
-    const invalid = total - valid;
-
-    const allErrors = results.flatMap(r => r.errors);
-    const allWarnings = results.flatMap(r => r.warnings);
-
+    let valid = 0;
+    let errorCount = 0;
+    let warningCount = 0;
     const errorsByRule = Object.create(null);
-    allErrors.forEach(error => {
-        const ruleKey = String(error.rule || 'unknown');
-        if (!isSafeKey(ruleKey)) return;
-        errorsByRule[ruleKey] = (Object.hasOwn(errorsByRule, ruleKey) ? errorsByRule[ruleKey] : 0) + 1;
-    });
+
+    for (let i = 0; i < total; i++) {
+        const result = results[i];
+        if (result.valid) valid++;
+        errorCount += result.errors.length;
+        warningCount += result.warnings.length;
+        for (let j = 0; j < result.errors.length; j++) {
+            const ruleKey = String(result.errors[j].rule || 'unknown');
+            if (!isSafeKey(ruleKey)) continue;
+            errorsByRule[ruleKey] = (Object.hasOwn(errorsByRule, ruleKey) ? errorsByRule[ruleKey] : 0) + 1;
+        }
+    }
+
+    const invalid = total - valid;
 
     return {
         total_count: total,
         valid_count: valid,
         invalid_count: invalid,
-        error_count: allErrors.length,
-        warning_count: allWarnings.length,
+        error_count: errorCount,
+        warning_count: warningCount,
         validation_rate: total > 0 ? Math.round((valid / total) * 100) : 100,
         error_breakdown: errorsByRule
     };

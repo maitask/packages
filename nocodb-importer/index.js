@@ -234,7 +234,7 @@ function parseCsv(content, delimiter, inferTypes) {
         return { columns: [], rows: [] };
     }
 
-    columns = rows.shift().map(function (name) {
+    columns = rows[0].map(function (name) {
         var trimmed = name.trim();
         if (trimmed === '__proto__' || trimmed === 'constructor' || trimmed === 'prototype') {
             throw new Error('Unsafe CSV column header: ' + trimmed);
@@ -242,8 +242,8 @@ function parseCsv(content, delimiter, inferTypes) {
         return trimmed;
     });
 
-    var objects = [];
-    for (var r = 0; r < rows.length; r++) {
+    var objects = new Array(Math.max(0, rows.length - 1));
+    for (var r = 1; r < rows.length; r++) {
         var row = rows[r];
         var record = Object.create(null);
         for (var c = 0; c < columns.length; c++) {
@@ -251,7 +251,7 @@ function parseCsv(content, delimiter, inferTypes) {
             var cell = row[c] !== undefined ? row[c] : '';
             record[columnName] = inferTypes ? inferValue(cell) : cell;
         }
-        objects.push(record);
+        objects[r - 1] = record;
     }
 
     return { columns: columns, rows: objects };

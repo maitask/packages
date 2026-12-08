@@ -343,65 +343,122 @@ function getNestedValue(obj, path) {
  * Filter data based on conditions
  * condition: { field: value } or { field: { $gt: value } }
  */
+function compileCondition(condition) {
+    if (!condition || typeof condition !== 'object') return [];
+    const compiled = [];
+    for (const key of Object.keys(condition)) {
+        if (!Object.hasOwn(condition, key) || !isSafePathKey(key)) continue;
+        const value = condition[key];
+        const pathParts = String(key || '').split('.');
+        if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+            const ops = [];
+            for (const op of Object.keys(value)) {
+                if (!Object.hasOwn(value, op)) continue;
+                const target = value[op];
+                if (op === '$regex') {
+                    const pattern = target instanceof RegExp ? target.source : String(target ?? '');
+                    let regex = null;
+                    if (pattern && pattern.length <= 512) {
+                        try {
+                            regex = target instanceof RegExp ? target : new RegExp(pattern);
+                        } catch {
+                            regex = null;
+                        }
+                    }
+                    ops.push({ op, target, regex });
+                } else if ((op === '$in' || op === '$nin') && Array.isArray(target)) {
+                    ops.push({ op, target, set: target.length >= 4 ? new Set(target) : null });
+                } else {
+                    ops.push({ op, target });
+                }
+            }
+            compiled.push({ pathParts, isOperatorObject: true, ops });
+        } else {
+            compiled.push({ pathParts, isOperatorObject: false, expected: value });
+        }
+    }
+    return compiled;
+}
+
+function getNestedValueByParts(obj, parts) {
+    let current = obj;
+    for (let i = 0; i < parts.length; i++) {
+        if (current === null || current === undefined) {
+            return undefined;
+        }
+        const part = parts[i];
+        const bracketIdx = part.indexOf('[');
+        if (bracketIdx !== -1 && part.endsWith(']')) {
+            const arrayMatch = part.match(/^(.+)\[(\d+)\]$/);
+            if (arrayMatch) {
+                const prop = arrayMatch[1];
+                if (!isSafePathKey(prop) || typeof current !== 'object' || !Object.hasOwn(current, prop)) {
+                    return undefined;
+                }
+                current = current[prop];
+                if (Array.isArray(current)) {
+                    current = current[parseInt(arrayMatch[2], 10)];
+                } else {
+                    return undefined;
+                }
+                continue;
+            }
+        }
+        if (!isSafePathKey(part) || typeof current !== 'object' || !Object.hasOwn(current, part)) {
+            return undefined;
+        }
+        current = current[part];
+    }
+    return current;
+}
+
 function filterData(data, condition) {
     if (!Array.isArray(data)) {
         data = [data];
     }
 
-    return data.filter(item => matchesCondition(item, condition));
+    const compiled = compileCondition(condition);
+    if (compiled.length === 0) {
+        return data.slice();
+    }
+
+    return data.filter(item => matchesCompiledCondition(item, compiled));
 }
 
-/**
- * Check if item matches condition
- */
-function matchesCondition(item, condition) {
-    if (!condition || typeof condition !== 'object') return true;
-    for (const key of Object.keys(condition)) {
-        if (!Object.hasOwn(condition, key) || !isSafePathKey(key)) continue;
-        const value = condition[key];
-        const itemValue = getNestedValue(item, key);
-
-        if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-            for (const op of Object.keys(value)) {
-                if (!Object.hasOwn(value, op)) continue;
-                if (!evaluateOperator(itemValue, op, value[op])) {
+function matchesCompiledCondition(item, compiled) {
+    for (let i = 0; i < compiled.length; i++) {
+        const clause = compiled[i];
+        const itemValue = getNestedValueByParts(item, clause.pathParts);
+        if (clause.isOperatorObject) {
+            for (let j = 0; j < clause.ops.length; j++) {
+                const entry = clause.ops[j];
+                if (!evaluateCompiledOperator(itemValue, entry)) {
                     return false;
                 }
             }
-        } else {
-            if (itemValue !== value) {
-                return false;
-            }
+        } else if (itemValue !== clause.expected) {
+            return false;
         }
     }
-
     return true;
 }
 
 /**
- * Evaluate comparison operator
+ * Evaluate pre-compiled comparison operator
  */
-function evaluateOperator(value, operator, target) {
-    switch (operator) {
+function evaluateCompiledOperator(value, entry) {
+    const target = entry.target;
+    switch (entry.op) {
         case '$eq': return value === target;
         case '$ne': return value !== target;
         case '$gt': return value > target;
         case '$gte': return value >= target;
         case '$lt': return value < target;
         case '$lte': return value <= target;
-        case '$in': return Array.isArray(target) && target.includes(value);
-        case '$nin': return Array.isArray(target) && !target.includes(value);
+        case '$in': return entry.set ? entry.set.has(value) : (Array.isArray(target) && target.includes(value));
+        case '$nin': return entry.set ? !entry.set.has(value) : (Array.isArray(target) && !target.includes(value));
         case '$exists': return (value !== undefined) === target;
-        case '$regex': {
-            const pattern = target instanceof RegExp ? target.source : String(target ?? '');
-            if (!pattern || pattern.length > 512) return false;
-            try {
-                const regex = target instanceof RegExp ? target : new RegExp(pattern);
-                return regex.test(String(value ?? ''));
-            } catch {
-                return false;
-            }
-        }
+        case '$regex': return entry.regex ? entry.regex.test(String(value ?? '')) : false;
         default: return false;
     }
 }

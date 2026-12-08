@@ -104,15 +104,19 @@ function parseCsv(text, config) {
   if (rows.length === 0) return [];
 
   if (config.csvHeader) {
-    const rawHeaders = config.csvHeaders || rows.shift();
+    const rawHeaders = config.csvHeaders || rows[0];
+    const startIndex = config.csvHeaders ? 0 : 1;
     const headers = makeUniqueHeaders(rawHeaders);
-    return rows.map(row => {
+    const result = new Array(Math.max(0, rows.length - startIndex));
+    for (let r = startIndex; r < rows.length; r++) {
+      const row = rows[r];
       const item = Object.create(null);
-      headers.forEach((header, index) => {
-        item[header] = parseDelimitedScalar(row[index] ?? '', config);
-      });
-      return item;
-    });
+      for (let c = 0; c < headers.length; c++) {
+        item[headers[c]] = parseDelimitedScalar(row[c] ?? '', config);
+      }
+      result[r - startIndex] = item;
+    }
+    return result;
   }
 
   return rows.map(row => row.map(value => parseDelimitedScalar(value, config)));
